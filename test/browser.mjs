@@ -38,6 +38,7 @@ try {
   assert.equal(stack.camera.starts, 1); assert.equal(stack.local.hostStatus().capturing, false);
   stack.camera.failNext = true; await clients[1].locator('#host-camera-toggle').click();
   await clients[0].waitForFunction(() => document.querySelector('#host-status').textContent.includes('被占用'));
+  await clients[1].waitForFunction(() => document.querySelector('#host-camera-toggle').textContent === '重启摄像头');
   await startCameras(clients[1]); await clients[0].waitForFunction(() => document.querySelector('#host-camera-toggle').textContent === '关闭摄像头');
   await setView(clients[0], 0, 3, 0.4); await synced(clients[1], 3, 0.4);
   await clients[0].evaluate(() => window.testSockets.find(s => new URL(s.url).pathname === '/ws' && s.readyState === 1).close());

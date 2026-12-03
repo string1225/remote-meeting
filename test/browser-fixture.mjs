@@ -60,7 +60,7 @@ export async function setView(page, camera, zoom, x) {
   await page.waitForFunction(({ zoom }) => document.querySelector('.crop-status')?.textContent.includes(zoom.toFixed(1) + '×'), { zoom });
 }
 export async function startCameras(page) {
-  if (await page.locator('#host-camera-toggle').textContent() === '启动摄像头') await page.locator('#host-camera-toggle').click();
+  if (['启动摄像头', '重启摄像头'].includes(await page.locator('#host-camera-toggle').textContent())) await page.locator('#host-camera-toggle').click();
   await page.waitForFunction(() => document.querySelector('#host-camera-toggle').textContent === '关闭摄像头' && !document.querySelector('#host-camera-toggle').disabled);
 }
 export async function duplex(page, host = false) {

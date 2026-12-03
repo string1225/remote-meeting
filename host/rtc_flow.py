@@ -125,7 +125,7 @@ def pace_peer(pc, bitrate, burst_seconds=0):
                 ntp = getattr(track, 'capture_ntp', None)
                 key = (ssrc, timestamp)
                 if key not in captures:
-                    captures[key] = (ntp, getattr(track, 'capture_monotonic', None))
+                    captures[key] = (ntp, getattr(track, 'send_monotonic', None))
                     while len(captures) > 1024: captures.pop(next(iter(captures)))
                 ntp, captured_at = captures[key]
                 if ntp: sample = ((ssrc, timestamp), ntp)

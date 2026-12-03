@@ -47,7 +47,7 @@ control.setEnabled(false);
 function renderButton() {
   const button = $('host-camera-toggle');
   button.disabled = !connected || state === 'starting' || state === 'offline';
-  button.textContent = state === 'starting' ? '摄像头正在准备…' : state === 'capturing' ? '关闭摄像头' : '启动摄像头';
+  button.textContent = state === 'starting' ? '摄像头正在准备…' : state === 'capturing' ? '关闭摄像头' : state === 'error' ? '重启摄像头' : '启动摄像头';
   button.setAttribute('aria-pressed', String(state === 'capturing'));
   control.setEnabled(connected && state === 'capturing');
   $('join-button').hidden = connected;

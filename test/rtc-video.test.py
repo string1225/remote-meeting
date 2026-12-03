@@ -46,50 +46,66 @@ class RtcVideoTests(unittest.TestCase):
         self.assertEqual(worker.output_dimensions(1920, 1080, dict(width=1920, height=1080, fps=30, profile='1080p30')), (1920, 1080))
         self.assertEqual(worker.output_dimensions(1920, 1080, dict(width=854, height=480, fps=30, profile='480p30')), (854, 480))
 
-    def test_buffered_hardware_recovers_with_a_fresh_decodable_keyframe(self):
-        delayed = av.Packet(b'old hardware frame')
-        delayed.pts, delayed.time_base = 8964000, Fraction(1, 90000)
-        fake = SimpleNamespace(bit_rate=1500000, encode=lambda frame: [delayed])
-        real_factory = worker.video_encoder
+    def test_gpu_keeps_buffered_frames_and_reopens_the_same_hardware_for_rate_changes(self):
+        def encode(frame):
+            packet = av.Packet(b'hardware frame')
+            packet.pts, packet.time_base = frame.pts - 45000, frame.time_base
+            packet.is_keyframe = frame.pict_type == av.video.frame.PictureType.I
+            return [packet]
         def factory(width, height, fps, preferred, bitrate):
-            if preferred == 'auto': return fake, 'h264_mf'
-            return real_factory(width, height, fps, preferred, bitrate)
-        with patch.object(worker, 'video_encoder', side_effect=factory), patch.object(worker.time, 'monotonic', return_value=100):
-            encoder = worker.LiveVideoEncoder(640, 360, 30, 'auto', 1500000)
-            frame = av.VideoFrame(640, 360, 'yuv420p')
-            frame.pts, frame.time_base = 9000000, Fraction(1, 90000)
-            packets = encoder.encode(frame, 1500000, 30)
-            self.assertEqual(encoder.name, 'libx264')
-            self.assertEqual(encoder.fallback_reason, 'mf-frame-buffer')
-            self.assertTrue(packets[0].is_keyframe)
-            self.assertEqual(packets[0].pts, frame.pts)
-            decoder = av.CodecContext.create('h264', 'r')
-            self.assertTrue([image for packet in packets for image in decoder.decode(packet)])
-
-    def test_hardware_rate_or_framerate_changes_do_not_keep_a_stale_encoder(self):
-        real_factory = worker.video_encoder
-        for bitrate, fps, reason in [(250000, 30, 'mf-rate-change'), (1500000, 5, 'mf-frame-buffer')]:
-            fake = SimpleNamespace(bit_rate=1500000, encode=lambda frame: self.fail('Buffered MFT must not be fed at the new rate'))
-            def factory(width, height, fps, preferred, bitrate):
-                if preferred == 'auto': return fake, 'h264_mf'
-                return real_factory(width, height, fps, preferred, bitrate)
-            with patch.object(worker, 'video_encoder', side_effect=factory):
-                encoder = worker.LiveVideoEncoder(640, 360, 30, 'auto', 1500000)
+            self.assertIn(preferred, ('auto', 'h264_mf'))
+            return SimpleNamespace(bit_rate=bitrate, encode=encode), 'h264_mf'
+        with patch.object(worker, 'video_encoder', side_effect=factory) as open_codec, patch.object(worker.time, 'monotonic') as clock:
+            encoder = worker.LiveVideoEncoder(640, 360, 10, 'auto', 1500000)
+            for now, bitrate, keyframe in [(100, 1500000, True), (100.2, 400000, True), (100.4, 800000, False)]:
+                clock.return_value = now
                 frame = av.VideoFrame(640, 360, 'yuv420p')
-                frame.pts, frame.time_base = 9000000, Fraction(1, 90000)
-                packets = encoder.encode(frame, bitrate, fps)
-                self.assertEqual(encoder.fallback_reason, reason)
-                self.assertEqual(encoder.codec.bit_rate, bitrate)
-                self.assertTrue(packets[0].is_keyframe)
+                frame.pts, frame.time_base = round(now * 90000), Fraction(1, 90000)
+                self.assertEqual(encoder.encode(frame, bitrate)[0].is_keyframe, keyframe)
+            self.assertEqual(open_codec.call_count, 2)
+            self.assertEqual(encoder.codec.bit_rate, 400000)
+
+    def test_automatic_encoder_does_not_hide_hardware_initialization_failure(self):
+        with patch.object(worker, 'av', SimpleNamespace(CodecContext=SimpleNamespace(create=lambda name, mode: self.unavailable_encoder(name)))):
+            with self.assertRaisesRegex(RuntimeError, 'h264_qsv: unavailable; h264_mf: unavailable'):
+                worker.video_encoder(640, 360, 10)
+
+    def unavailable_encoder(self, name):
+        self.assertIn(name, ('h264_qsv', 'h264_mf'))
+        raise RuntimeError('unavailable')
+
+    def test_gpu_that_keeps_returning_no_frames_reports_failure(self):
+        fake = SimpleNamespace(bit_rate=1500000, encode=lambda frame: [])
+        with patch.object(worker, 'video_encoder', return_value=(fake, 'h264_mf')), patch.object(worker.time, 'monotonic') as clock:
+            encoder = worker.LiveVideoEncoder(640, 360, 10, 'auto', 1500000)
+            frame = av.VideoFrame(640, 360, 'yuv420p')
+            for now in (100, 101, 102):
+                clock.return_value = now
+                self.assertEqual(encoder.encode(frame, 1500000), [])
+            clock.return_value = 103
+            with self.assertRaisesRegex(RuntimeError, 'h264_mf.*usable'):
+                encoder.encode(frame, 1500000)
 
 
 class RtcFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hardware_buffering_keeps_capture_clock_and_has_its_own_send_budget(self):
+        source = worker.Broadcast('video', asyncio.get_running_loop())
+        track = worker.Subscription(source)
+        now = time.monotonic()
+        pts = round((now - 0.6) * 90000)
+        base = Fraction(1, 90000)
+        track.deliver((b'encoded', pts, base, now, True, True))
+        self.assertEqual((await track.recv()).pts, pts)
+        self.assertEqual(track.send_monotonic, now)
+        self.assertAlmostEqual(track.capture_ntp / (1 << 32), worker.capture_ntp(pts, base) / (1 << 32), delta=0.1)
+        track.stop()
+
     async def test_overflow_and_stale_video_wait_for_a_fresh_keyframe(self):
         requests = []
         source = worker.Broadcast('video', asyncio.get_running_loop(), lambda: requests.append(True))
         sub = worker.Subscription(source)
         sub.queue = asyncio.Queue(maxsize=3)
-        def frame(pts, key=False, age=0): return (b'encoded', pts, Fraction(1, 90000), time.monotonic()-age, key)
+        def frame(pts, key=False, age=0): return (b'encoded', pts, Fraction(1, 90000), time.monotonic()-age, key, False)
         sub.deliver(frame(1))
         self.assertTrue(sub.queue.empty())
         for pts in range(2, 6): sub.deliver(frame(pts, pts == 2))

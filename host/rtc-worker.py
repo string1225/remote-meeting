@@ -37,7 +37,7 @@ class Subscription(MediaStreamTrack):
         self.kind, self.source = source.kind, source
         self.queue = asyncio.Queue(maxsize=8 if self.kind == 'video' else 3)
         self.capture_ntp = None
-        self.capture_monotonic = None
+        self.send_monotonic = None
         self.dropped = 0
         self.waiting_keyframe = self.kind == 'video'
         source.listeners.add(self)
@@ -60,7 +60,7 @@ class Subscription(MediaStreamTrack):
 
     async def recv(self):
         while True:
-            data, pts, base, created, keyframe = await self.queue.get()
+            data, pts, base, created, keyframe, buffered = await self.queue.get()
             if self.kind != 'video' or time.monotonic() - created <= MAX_FRAME_AGE: break
             self.dropped += 1 + self.queue.qsize()
             while not self.queue.empty(): self.queue.get_nowait()
@@ -70,7 +70,7 @@ class Subscription(MediaStreamTrack):
         packet.pts = packet.dts = pts
         packet.time_base = base
         self.capture_ntp = capture_ntp(pts, base)
-        self.capture_monotonic = float(pts * base)
+        self.send_monotonic = created if buffered else float(pts * base)
         return packet
 
     def discard_video(self):
@@ -91,8 +91,8 @@ class Broadcast:
         self.keyframe = keyframe
         self.listeners = set()
 
-    def publish(self, packet):
-        value = (bytes(packet), packet.pts, packet.time_base, time.monotonic(), packet.is_keyframe)
+    def publish(self, packet, buffered=False):
+        value = (bytes(packet), packet.pts, packet.time_base, time.monotonic(), packet.is_keyframe, buffered)
         def deliver():
             for listener in tuple(self.listeners):
                 listener.deliver(value)
@@ -111,7 +111,7 @@ def output_dimensions(width, height, settings):
 
 def video_encoder(width, height, fps, preferred='auto', bitrate=VIDEO_BITRATE):
     errors = []
-    for name in (['h264_qsv', 'h264_mf', 'libx264'] if preferred == 'auto' else [preferred]):
+    for name in (['h264_qsv', 'h264_mf'] if preferred == 'auto' else [preferred]):
         try:
             codec = av.CodecContext.create(name, 'w')
             codec.width, codec.height, codec.bit_rate = width, height, bitrate
@@ -142,33 +142,42 @@ class LiveVideoEncoder:
     def __init__(self, width, height, fps, preferred, bitrate):
         self.width, self.height, self.fps = width, height, fps
         self.codec, self.name = video_encoder(width, height, fps, preferred, bitrate)
-        self.fallback_reason = ''
+        self.reconfigured_at = float('-inf')
+        self.last_input = self.last_output = None
+        self.waiting_keyframe = self.request_keyframe = True
 
-    def fallback(self, bitrate, reason):
-        # Some legacy hardware MFTs buffer several frames and ignore live rate
-        # changes. Re-encode a fresh IDR instead of publishing their stale queue.
-        self.codec, self.name = video_encoder(self.width, self.height, self.fps, 'libx264', bitrate)
-        self.fallback_reason = reason
-
-    def encode(self, frame, bitrate, fps):
+    def encode(self, frame, bitrate):
+        now = time.monotonic()
         changed = abs(self.codec.bit_rate - bitrate) > self.codec.bit_rate * 0.15
-        if self.name == 'h264_mf' and (fps < 15 or changed):
-            self.fallback(bitrate, 'mf-frame-buffer' if fps < 15 else 'mf-rate-change')
-            frame.pict_type = av.video.frame.PictureType.I
-        elif changed:
+        if self.last_input is None or now - self.last_input > 1.5:
+            self.last_output = now
+        self.last_input = now
+        if self.name == 'h264_mf' and changed and now - self.reconfigured_at >= 2:
+            self.codec = None
+            self.codec, _ = video_encoder(self.width, self.height, self.fps, self.name, bitrate)
+            self.reconfigured_at = now
+            self.waiting_keyframe = self.request_keyframe = True
+        elif self.name != 'h264_mf' and changed:
             self.codec.bit_rate = bitrate
-        packets = list(self.codec.encode(frame))
-        if self.name == 'h264_mf':
-            # video_encoder primes the driver with a timestamp-zero probe.
-            packets = [packet for packet in packets if packet.pts != 0]
-        if self.name == 'h264_mf' and any(
-                packet.pts is not None and packet.time_base is not None and
-                time.monotonic() - float(packet.pts * packet.time_base) > MAX_FRAME_AGE * 0.75
-                for packet in packets):
-            self.fallback(bitrate, 'mf-frame-buffer')
+        if self.request_keyframe:
             frame.pict_type = av.video.frame.PictureType.I
-            packets = list(self.codec.encode(frame))
-        return packets
+            self.request_keyframe = False
+        packets = list(self.codec.encode(frame))
+        now = time.monotonic()
+        fresh = []
+        for packet in packets:
+            if packet.pts in (None, 0) or packet.time_base is None: continue
+            if self.name == 'h264_mf' and now - float(packet.pts * packet.time_base) > 1.5:
+                if not self.waiting_keyframe: self.request_keyframe = True
+                self.waiting_keyframe = True
+                continue
+            if self.waiting_keyframe and not packet.is_keyframe: continue
+            self.waiting_keyframe = False
+            fresh.append(packet)
+        if fresh: self.last_output = now
+        elif now - self.last_output > 2.5:
+            raise RuntimeError(f'{self.name} did not produce usable H.264 frames')
+        return fresh
 
 
 class Devices:
@@ -202,13 +211,13 @@ class Devices:
     def camera_loop(self):
         sources, encoder_errors, encoder_info, encode_times = [], [], [], []
         pending, encoder_ready = queue.Queue(maxsize=1), threading.Event()
-        encoded, encoded_bytes, largest_frame, encoder_thread, failed = [0], [0], [0], None, False
+        encoded, encoded_bytes, largest_frame, encoder_thread, failure = [0], [0], [0], None, None
         settings = self.config['output']
         width, height, fps = settings['width'], settings['height'], settings['fps']
         def encode():
             try:
                 encoder = LiveVideoEncoder(width, height, fps, self.config.get('encoder', 'auto'), self.target_bitrate)
-                encoder_info.append((encoder.name, encoder.codec.bit_rate, encoder.fallback_reason)); encoder_ready.set()
+                encoder_info.append((encoder.name, encoder.codec.bit_rate)); encoder_ready.set()
                 while not self.camera_stop.is_set():
                     try: image, pts = pending.get(timeout=0.1)
                     except queue.Empty: continue
@@ -218,15 +227,14 @@ class Devices:
                     if encoded[0] % fps == 0 or self.force_keyframe.is_set():
                         self.force_keyframe.clear()
                         frame.pict_type = av.video.frame.PictureType.I
-                    for packet in encoder.encode(frame, self.target_bitrate, self.target_fps):
+                    for packet in encoder.encode(frame, self.target_bitrate):
                         encoded_bytes[0] += len(bytes(packet)); largest_frame[0] = max(largest_frame[0], len(bytes(packet)))
-                        self.video.publish(packet)
-                    encoder_info[0] = (encoder.name, encoder.codec.bit_rate, encoder.fallback_reason)
+                        self.video.publish(packet, buffered=encoder.name == 'h264_mf')
                     encoded[0] += 1
                     encode_times.append((time.perf_counter() - start) * 1000)
                     if len(encode_times) > 30: del encode_times[0]
             except Exception as error:
-                encoder_errors.append(error); encoder_ready.set()
+                encoder_errors.append(RuntimeError(f'视频编码失败：{error}')); encoder_ready.set()
         try:
             if self.config.get('synthetic'):
                 names = ['Synthetic camera 0', 'Synthetic camera 1']
@@ -244,7 +252,7 @@ class Devices:
             encoder_thread = threading.Thread(target=encode, daemon=True)
             encoder_thread.start(); encoder_ready.wait()
             if encoder_errors: raise encoder_errors[0]
-            encoder, bitrate, _ = encoder_info[0]
+            encoder, bitrate = encoder_info[0]
             if self.camera_stop.is_set(): return
             emit(type='camera-state', state='ready', cameras=[s.info for s in sources], encoder=encoder,
                  output=dict(width=width, height=height, fps=fps, targetBitrate=bitrate))
@@ -277,18 +285,18 @@ class Devices:
                 elapsed = time.monotonic() - last
                 if elapsed >= 2:
                     produced, times = encoded[0], encode_times.copy()
-                    emit(type='metrics', fps=round((produced-last_encoded)/elapsed, 1), composeFps=round(count/elapsed, 1), encodeMs=round(sum(times)/max(1,len(times)), 1), renderMs=round(render_ms/count, 1), encoder=encoder_info[0][0], encoderFallback=encoder_info[0][2], videoCeiling=self.video_ceiling, targetBitrate=self.target_bitrate, encodedKbps=round((encoded_bytes[0]-last_bytes)*8/elapsed/1000), largestFrameBytes=largest_frame[0])
+                    emit(type='metrics', fps=round((produced-last_encoded)/elapsed, 1), composeFps=round(count/elapsed, 1), encodeMs=round(sum(times)/max(1,len(times)), 1), renderMs=round(render_ms/count, 1), encoder=encoder, videoCeiling=self.video_ceiling, targetBitrate=self.target_bitrate, encodedKbps=round((encoded_bytes[0]-last_bytes)*8/elapsed/1000), largestFrameBytes=largest_frame[0])
                     last_bytes = encoded_bytes[0]; largest_frame[0] = 0
                     last, count, last_encoded, render_ms = time.monotonic(), 0, produced, 0
         except Exception as error:
-            failed = True
-            emit(type='camera-state', state='error', message=str(error))
+            failure = error
         finally:
             self.camera_stop.set()
             if encoder_thread: encoder_thread.join()
             for source in sources: source.close()
             emit(type='preview', jpeg='')
-            if not failed: emit(type='camera-state', state='stopped')
+            if failure is not None: emit(type='camera-state', state='error', message=str(failure))
+            else: emit(type='camera-state', state='stopped')
 
     async def camera_close(self):
         self.camera_stop.set()
@@ -466,7 +474,10 @@ async def main():
                 emit(type='devices-list', requestId=message['requestId'], devices=catalog)
             elif kind in ('camera-start', 'camera-stop', 'microphone-start', 'microphone-stop', 'devices-config', 'video-config'):
                 async with device_lock:
-                    if kind == 'camera-start': devices.camera_start()
+                    if kind == 'camera-start':
+                        if devices.camera_thread and devices.camera_stop.is_set():
+                            await asyncio.to_thread(devices.camera_thread.join)
+                        devices.camera_start()
                     elif kind == 'camera-stop': await devices.camera_close()
                     elif kind == 'microphone-start': devices.microphone_start()
                     elif kind == 'microphone-stop': await devices.microphone_close()
