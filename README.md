@@ -22,7 +22,7 @@ Windows 后端直接采集 USB 主摄像头、笔记本前置摄像头和话筒�
 
 GET /api/devices 返回本地后端枚举和选择，PUT /api/devices/config 保存设置，二者要求同源请求和 X-Host-Console:1。设备未连接或设置无效时拒绝保存。
 
-PUT /api/video 接受 {"profile":"480p30"}、{"profile":"720p20"}、{"profile":"1080p10"} 或 {"profile":"1080p30"}，要求同源 JSON 请求和 X-Host-Console:1；远端通过认证后的 video-profile 控制调用同一逻辑。读取或更改关闭状态的画质不会自动开启设备。
+PUT /api/video 接受 {"profile":"360p30"}、{"profile":"480p30"}、{"profile":"720p30"} 或 {"profile":"1080p30"}，要求同源 JSON 请求和 X-Host-Console:1；远端通过认证后的 video-profile 控制调用同一逻辑。读取或更改关闭状态的画质不会自动开启设备。
 
 ## 数据与性能
 
@@ -60,7 +60,7 @@ node host/index.js
 powershell -NoProfile -ExecutionPolicy Bypass -File host/install.ps1
 ```
 
-在 .local/host.json 设置 serverUrl、agentKey、nodePath、browserPath。serverUrl 使用云端 /meeting/ 地址，agentKey 与 HOST_AGENT_KEY 相同。cameras 顺序为 USB、笔记本前置；空数组自动识别。output.profile 设置初始档位，默认 720p20；网页保存的 .local/video.json 优先于初始配置，1080p 仅在明确选择 1080p10 / 1080p30 时启用。原生后端按实际主源等比计算输出，不放大低分辨率源。rtc.pythonPath 可指定 Python；rtc.encoder 可设 auto、h264_qsv 或 libx264，默认 auto。headless:false 显示现场窗口。
+在 .local/host.json 设置 serverUrl、agentKey、nodePath、browserPath。serverUrl 使用云端 /meeting/ 地址，agentKey 与 HOST_AGENT_KEY 相同。cameras 顺序为 USB、笔记本前置；空数组自动识别。output.profile 设置初始档位，默认 720p30；网页保存的 .local/video.json 优先于初始配置，1080p 仅在明确选择 1080p30 时启用。原生后端按实际主源等比计算输出，不放大低分辨率源。rtc.pythonPath 可指定 Python；rtc.encoder 可设 auto、h264_qsv 或 libx264，默认 auto。headless:false 显示现场窗口。
 
 更新后可在已登录 Windows 桌面中双击 `host/restart.cmd`，自动核对并关闭旧主机进程树，重新启动常驻程序和现场窗口；服务账号无权关闭其他用户的进程时，不要反复重试同一命令。
 

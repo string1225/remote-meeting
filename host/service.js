@@ -141,7 +141,7 @@ export function createHostService(config, { cameraFactory = createRtcWorker, hea
     send(cloud, { type: 'host-state', state: current.state, message: current.message, cameras: current.cameras, output: current.output, videoChanging, view: current.view, virtualCamera: current.virtualCamera, media: mediaStatus, microphoneStatus });
   }
   async function changeVideo(profile) {
-    validateVideoProfile(profile);
+    profile = validateVideoProfile(profile);
     if (videoChanging || output.profile === profile) return;
     videoChanging = true; publish();
     try {

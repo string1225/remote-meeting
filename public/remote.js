@@ -54,10 +54,10 @@ function renderButton() {
 }
 function hostStatus(status) {
   state = status.state;
-  $('video-profile').value = status.output?.profile || '720p20'; $('video-profile').disabled = !connected || status.videoChanging === true || state === 'offline';
+  $('video-profile').value = status.output?.profile || '720p30'; $('video-profile').disabled = !connected || status.videoChanging === true || state === 'offline';
   const labels = { offline: '现场主机离线 · 等待上线', idle: '现场摄像头已关闭', starting: '正在准备现场摄像头…', capturing: '现场摄像头已开启', error: '摄像头异常：' + (status.message || '请检查本地设备') };
   $('host-status').textContent = labels[state] || '正在读取主机状态…';
-  $('capture-info').textContent = (status.output?.width || 1280) + ' × ' + (status.output?.height || 720) + ' / ' + (status.output?.fps || 20) + ' fps · USB 主画面 + 右下角笔记本画中画';
+  $('capture-info').textContent = (status.output?.width || 1280) + ' × ' + (status.output?.height || 720) + ' / ' + (status.output?.fps || 30) + ' fps · USB 主画面 + 右下角笔记本画中画';
   hostMedia = status.media || {};
   $('host-microphone-toggle').textContent = status.microphoneStatus?.state === 'starting' ? '现场话筒正在启动…' : hostMedia.audio ? '关闭现场话筒' : '开启现场话筒';
   $('host-microphone-toggle').disabled = !connected || status.microphoneStatus?.state === 'starting';

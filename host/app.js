@@ -30,7 +30,7 @@ function render(status) {
   current = status;
   $('connection').textContent = status.online ? '● 远端接入在线' : status.paused ? '远端接入已暂停' : '正在连接远端…';
   $('people-count').textContent = status.peers.length + ' / 2 位远端';
-  $('video-profile').value = status.output.profile || '720p20'; $('video-profile').disabled = status.videoChanging;
+  $('video-profile').value = status.output.profile || '720p30'; $('video-profile').disabled = status.videoChanging;
   $('capture-status').textContent = status.capturing ? '现场摄像头已开启' : status.state === 'starting' ? '正在切换摄像头…' : status.state === 'error' ? '摄像头启动失败' : '待机 · 原摄像头已释放';
   $('local-camera-toggle').textContent = status.state === 'starting' ? '取消启动 / 关闭' : status.capturing ? '关闭摄像头' : '启动摄像头';
   $('host-microphone-toggle').textContent = status.microphoneStatus.state === 'starting' ? '话筒正在启动…' : status.microphone ? '关闭现场话筒' : '开启现场话筒';

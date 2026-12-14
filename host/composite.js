@@ -1,9 +1,9 @@
 import { cropRect, normalizeView } from './crop.js';
 
 export const videoProfiles = Object.freeze({
+  '360p30': { width: 640, height: 360, fps: 30 },
   '480p30': { width: 854, height: 480, fps: 30 },
-  '720p20': { width: 1280, height: 720, fps: 20 },
-  '1080p10': { width: 1920, height: 1080, fps: 10 },
+  '720p30': { width: 1280, height: 720, fps: 30 },
   '1080p30': { width: 1920, height: 1080, fps: 30 }
 });
 

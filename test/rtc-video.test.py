@@ -42,9 +42,9 @@ class RtcVideoTests(unittest.TestCase):
             self.assertEqual((decoded[0].width, decoded[0].height), (width, height))
 
     def test_1080p_requires_explicit_profile(self):
-        self.assertEqual(worker.output_dimensions(1920, 1080, dict(width=1920, height=1080, fps=10, profile='1080p10')), (1920, 1080))
         self.assertEqual(worker.output_dimensions(1920, 1080, dict(width=1920, height=1080, fps=30, profile='1080p30')), (1920, 1080))
         self.assertEqual(worker.output_dimensions(1920, 1080, dict(width=854, height=480, fps=30, profile='480p30')), (854, 480))
+        self.assertEqual(worker.output_dimensions(1920, 1080, dict(width=640, height=360, fps=30, profile='360p30')), (640, 360))
 
     def test_gpu_keeps_buffered_frames_and_reopens_the_same_hardware_for_rate_changes(self):
         def encode(frame):

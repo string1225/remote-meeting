@@ -102,7 +102,7 @@ class Broadcast:
 def output_dimensions(width, height, settings):
     # Bound the actual primary source, including after a device/PIP swap. Keep
     # its aspect ratio and never enlarge a low-resolution source for encoding.
-    limit = (1920, 1080) if settings.get('profile') in ('1080p10', '1080p30') else (1280, 720)
+    limit = (1920, 1080) if settings.get('profile') == '1080p30' else (1280, 720)
     scale = min(1, limit[0] / width, limit[1] / height,
                 settings['width'] / width, settings['height'] / height)
     return tuple(max(2, min(int(source) // 2 * 2, int(bound) // 2 * 2, round(source * scale / 2) * 2))
