@@ -149,6 +149,41 @@ class RtcFlowTests(unittest.IsolatedAsyncioTestCase):
         await video
         self.assertEqual(sent, [22, 11])
 
+    async def test_udp_rate_recovers_after_loss_without_a_stale_remb_ceiling(self):
+        from rtc_flow import UdpVideoRate
+        slow, healthy = UdpVideoRate(), UdpVideoRate()
+        for i in range(12):
+            slow.update(3600000, [4, None, 4][i % 3], 120000)
+            healthy.update(3600000, 0, 120000)
+        self.assertLess(slow.rate, 900000)
+        self.assertGreater(healthy.rate, 3000000)
+        for _ in range(32): slow.update(3600000, 0, 120000)
+        self.assertEqual(slow.rate, 3600000)
+        self.assertEqual(slow.update(900000, 0), 900000)
+
+    async def test_udp_preflight_skips_whole_frames_and_admits_a_recovery_keyframe(self):
+        from rtc_flow import TransportPacer
+        requested = []
+        source = SimpleNamespace(kind='video', listeners=set(), keyframe=lambda: requested.append(True))
+        track = worker.Subscription(source)
+        track.pacer = TransportPacer(None, lambda: 1800000, burst_seconds=.008)
+        def frame(size, keyframe):
+            now = time.monotonic()
+            return (b'a' * size, round(now * 90000), Fraction(1, 90000), now, keyframe, True)
+        track.deliver(frame(70_000, True))
+        self.assertTrue(track.pacer.can_start(70_000, time.monotonic(), True))
+        self.assertFalse(track.pacer.can_start(70_000, time.monotonic(), False))
+        self.assertEqual(len(bytes(await track.recv())), 70_000)
+        track.deliver(frame(160_000, False))
+        pending = asyncio.create_task(track.recv()); await asyncio.sleep(0)
+        self.assertEqual(track.dropped, 1)
+        self.assertFalse(pending.done())
+        track.deliver(frame(1000, False))
+        track.deliver(frame(70_000, True))
+        self.assertEqual(len(bytes(await asyncio.wait_for(pending, .1))), 70_000)
+        self.assertEqual(len(requested), 1)
+        track.stop()
+
     async def test_stalled_video_is_discarded_without_blocking_audio(self):
         from rtc_flow import TransportPacer
         pacer = TransportPacer(None, lambda: 1500000, audio_ssrcs=[22])

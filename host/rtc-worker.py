@@ -18,7 +18,7 @@ from aiortc.sdp import candidate_from_sdp, SessionDescription
 from audio_capture import Microphone, OpusPackets, microphones
 from relay import enforce_relay, ice_servers
 from udp_ice import UdpIceMux
-from rtc_flow import SINGLE_VIDEO_BITRATE, MAX_FRAME_AGE, video_budget, video_framerate, pace_peer, capture_ntp
+from rtc_flow import SINGLE_VIDEO_BITRATE, MAX_FRAME_AGE, UdpVideoRate, video_budget, video_framerate, pace_peer, capture_ntp
 
 spec = importlib.util.spec_from_file_location('capture', pathlib.Path(__file__).with_name('virtual-camera.py'))
 capture = importlib.util.module_from_spec(spec)
@@ -39,6 +39,8 @@ class Subscription(MediaStreamTrack):
         self.capture_ntp = None
         self.send_monotonic = None
         self.dropped = 0
+        self.pacer = None
+        self.sending_keyframe = False
         self.waiting_keyframe = self.kind == 'video'
         source.listeners.add(self)
         if self.waiting_keyframe: source.keyframe()
@@ -52,7 +54,7 @@ class Subscription(MediaStreamTrack):
             if self.waiting_keyframe:
                 if not value[4]:
                     self.dropped += 1
-                    self.source.keyframe()
+                    if not self.pacer: self.source.keyframe()
                     return
                 self.waiting_keyframe = False
         elif self.queue.full(): self.queue.get_nowait()
@@ -61,16 +63,16 @@ class Subscription(MediaStreamTrack):
     async def recv(self):
         while True:
             data, pts, base, created, keyframe, buffered = await self.queue.get()
-            if self.kind != 'video' or time.monotonic() - created <= MAX_FRAME_AGE: break
-            self.dropped += 1 + self.queue.qsize()
-            while not self.queue.empty(): self.queue.get_nowait()
-            self.waiting_keyframe = True
-            self.source.keyframe()
+            sent_at = created if buffered else float(pts * base)
+            if self.kind != 'video' or (time.monotonic() - created <= MAX_FRAME_AGE and
+                    (not self.pacer or self.pacer.can_start(len(data), sent_at, keyframe))): break
+            self.discard_video()
         packet = av.Packet(data)
         packet.pts = packet.dts = pts
         packet.time_base = base
         self.capture_ntp = capture_ntp(pts, base)
-        self.send_monotonic = created if buffered else float(pts * base)
+        self.send_monotonic = sent_at
+        self.sending_keyframe = keyframe
         return packet
 
     def discard_video(self):
@@ -78,7 +80,7 @@ class Subscription(MediaStreamTrack):
         self.dropped += 1 + self.queue.qsize()
         while not self.queue.empty(): self.queue.get_nowait()
         self.waiting_keyframe = True
-        self.source.keyframe()
+        if not self.pacer: self.source.keyframe()
 
     def stop(self):
         super().stop()
@@ -218,13 +220,15 @@ class Devices:
             try:
                 encoder = LiveVideoEncoder(width, height, fps, self.config.get('encoder', 'auto'), self.target_bitrate)
                 encoder_info.append((encoder.name, encoder.codec.bit_rate)); encoder_ready.set()
+                next_keyframe = 0
                 while not self.camera_stop.is_set():
                     try: image, pts = pending.get(timeout=0.1)
                     except queue.Empty: continue
                     start = time.perf_counter()
                     frame = av.VideoFrame.from_ndarray(cv2.cvtColor(image, cv2.COLOR_BGR2YUV_I420), format='yuv420p')
                     frame.pts, frame.time_base = pts, Fraction(1, 90000)
-                    if encoded[0] % fps == 0 or self.force_keyframe.is_set():
+                    if start >= next_keyframe or self.force_keyframe.is_set():
+                        next_keyframe = start + 1
                         self.force_keyframe.clear()
                         frame.pict_type = av.video.frame.PictureType.I
                     for packet in encoder.encode(frame, self.target_bitrate):
@@ -386,16 +390,23 @@ async def main():
     cv2.setNumThreads(2)
     devices = Devices(config, asyncio.get_running_loop())
     peers, remote_video, tasks, device_lock = {}, {}, set(), asyncio.Lock()
+    udp_rates, receiver_reports = {}, {}
     udp_mux = None
     udp_lock = asyncio.Lock()
     def budget(estimates=()):
         bandwidth = (config.get('hostMedia') or {}).get('bandwidthMbps') if (config.get('hostMedia') or {}).get('transport') == 'udp' else None
         devices.video_ceiling = video_budget(len(peers), remote_video=any(remote_video.get(id, True) for id in peers), bandwidth_mbps=bandwidth)
-        return video_budget(len(peers), estimates, any(remote_video.get(id, True) for id in peers), bandwidth_mbps=bandwidth)
+        if bandwidth:
+            # A single encoder serves both viewers. Protect the healthy path;
+            # an overloaded path skips complete frames and probes back up.
+            return min(devices.video_ceiling, max((r.rate for r in udp_rates.values()), default=1_800_000))
+        return video_budget(len(peers), estimates, any(remote_video.get(id, True) for id in peers))
     async def remove(id):
         nonlocal udp_mux
         peer = peers.pop(id, None)
         remote_video.pop(id, None)
+        udp_rates.pop(id, None)
+        receiver_reports.pop(id, None)
         devices.target_bitrate = budget()
         if peer:
             for sender in peer.getSenders():
@@ -422,6 +433,7 @@ async def main():
                             emit(type='udp-listening', port=udp_mux.transport.get_extra_info('sockname')[1])
                 pc = RTCPeerConnection(RTCConfiguration(iceServers=[] if udp else ice_servers(config), bundlePolicy=RTCBundlePolicy.BALANCED))
                 peers[id] = pc
+                if udp: udp_rates[id] = UdpVideoRate()
                 devices.target_bitrate = budget()
                 for source in [devices.video, devices.audio]:
                     t = pc.addTransceiver(Subscription(source), direction='sendonly')
@@ -430,7 +442,9 @@ async def main():
                         t.sender._send_keyframe = devices.request_keyframe
                 if udp: udp_mux.configure(pc)
                 else: enforce_relay(pc)
-                pace_peer(pc, lambda: devices.target_bitrate, burst_seconds=0.008 if udp else 0)
+                def peer_bitrate():
+                    return min(devices.video_ceiling, udp_rates[id].rate) if id in udp_rates else devices.target_bitrate
+                pace_peer(pc, peer_bitrate, burst_seconds=0.008 if udp else 0)
                 @pc.on('connectionstatechange')
                 async def state():
                     emit(type='peer-state', id=id, state=pc.connectionState)
@@ -446,9 +460,15 @@ async def main():
                 config['iceServers'] = message.get('iceServers', [])
                 config['hostMedia'] = message.get('hostMedia')
             elif kind == 'peer-remove': await remove(id)
+            elif kind == 'receiver-stats' and id in udp_rates:
+                data = message['data']
+                if data.get('incomingKbps', 0) > 0 and 'lossPercent' in data:
+                    receiver_reports[id] = (time.monotonic(), data['lossPercent'])
             elif kind == 'signal' and id in peers:
                 data = message['data']
-                if 'media' in data:
+                if data.get('keyframe') is True:
+                    devices.request_keyframe()
+                elif 'media' in data:
                     remote_video[id] = data['media'].get('video') is not False
                     devices.target_bitrate = budget()
                 elif 'description' in data:
@@ -505,21 +525,36 @@ async def main():
     async def feedback():
         previous_drops = {}
         while True:
-            estimates, drops, active_tracks = [], 0, set()
+            estimates, drops, active_tracks, pressure = [], 0, set(), []
             for id, pc in list(peers.items()):
                 for sender in pc.getSenders():
                     if sender.kind != 'video': continue
                     track = sender.track
                     if track:
                         active_tracks.add(track)
-                        if pc.connectionState == 'connected': drops += max(0, track.dropped - previous_drops.get(track, track.dropped))
+                        if pc.connectionState == 'connected':
+                            count = max(0, track.dropped - previous_drops.get(track, track.dropped))
+                            drops += count
+                            pressure.append(count >= 4)
                         previous_drops[track] = track.dropped
                     measured = getattr(sender, '_meeting_bandwidth', None)
-                    if measured and time.monotonic() - measured[0] < 10: estimates.append(measured[1])
+                    now = time.monotonic()
+                    estimate = measured[1] if measured and now - measured[0] < 10 else None
+                    if id in udp_rates and pc.connectionState == 'connected' and devices.video.listeners:
+                        received_at, loss = receiver_reports.pop(id, (0, None))
+                        udp_rates[id].update(devices.video_ceiling, loss if now - received_at < 6 else None, estimate)
+                    elif estimate is not None: estimates.append(estimate)
             previous_drops = {track: count for track, count in previous_drops.items() if track in active_tracks}
             devices.target_bitrate = budget(estimates)
-            devices.target_fps = video_framerate(devices.config['output']['fps'], devices.target_fps, drops)
-            if config.get('diagnostics'): emit(type='network-metrics', targetFps=devices.target_fps, dropped=drops, totalDropped=sum(track.dropped for track in active_tracks), queued=sum(track.queue.qsize() for track in active_tracks))
+            requested = devices.config['output']['fps']
+            if udp_rates:
+                # Do not cut source FPS because one viewer's queue is slow.
+                devices.target_fps = (max(15, int(devices.target_fps * .85)) if pressure and all(pressure)
+                                      else min(requested, devices.target_fps + 2))
+                devices.target_fps = min(requested, devices.target_fps)
+            else:
+                devices.target_fps = video_framerate(requested, devices.target_fps, drops)
+            if config.get('diagnostics'): emit(type='network-metrics', targetFps=devices.target_fps, dropped=drops, totalDropped=sum(track.dropped for track in active_tracks), peerKbps=[round(r.rate / 1000) for r in udp_rates.values()], queued=sum(track.queue.qsize() for track in active_tracks))
             await asyncio.sleep(2)
 
     task = asyncio.create_task(feedback()); tasks.add(task); task.add_done_callback(tasks.discard)

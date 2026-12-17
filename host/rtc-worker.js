@@ -42,6 +42,7 @@ export function createRtcWorker(config, publish) {
     peerAdd(id) { if (!peers.has(id)) { peers.add(id); send({ type: 'peer-add', id }); } },
     peerRemove(id) { if (peers.delete(id) && child) send({ type: 'peer-remove', id }); },
     signal(id, data) { if (peers.has(id)) send({ type: 'signal', id, data }); },
+    receiverStats(id, data) { if (peers.has(id) && child) send({ type: 'receiver-stats', id, data }); },
     get preview() { return preview; },
     async shutdown() {
       for (const request of requests.values()) { clearTimeout(request.timer); request.reject(new Error('本机服务已关闭')); } requests.clear();

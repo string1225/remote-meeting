@@ -212,7 +212,7 @@ export function createHostService(config, { cameraFactory = createRtcWorker, hea
         else if (message.type === 'peer-joined') { updateRemotes([...remotes.filter(p => p.id !== message.peer.id), message.peer]); send(renderer, message); }
         else if (message.type === 'peer-left') { updateRemotes(remotes.filter(p => p.id !== message.id)); send(renderer, message); }
         else if (message.type === 'control') command(message.data);
-        else if (message.type === 'media-stats' && remotes.some(p => p.id === message.from)) { receiverMetrics.set(message.from, { ...message.data, at: Date.now() }); publish(); }
+        else if (message.type === 'media-stats' && remotes.some(p => p.id === message.from)) { receiverMetrics.set(message.from, { ...message.data, at: Date.now() }); virtual.receiverStats?.(message.from, message.data); publish(); }
         else if (message.type === 'signal') {
           if (message.channel === 'host-media') {
             if (message.data.restart) { virtual.peerRemove?.(message.from); virtual.peerAdd?.(message.from); const media = remoteMedia.get(message.from); if (media) virtual.signal?.(message.from, { media }); }

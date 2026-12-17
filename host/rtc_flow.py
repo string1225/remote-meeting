@@ -10,6 +10,39 @@ SHARED_VIDEO_BITRATE = 900_000
 MIN_VIDEO_BITRATE = 250_000
 MAX_FRAME_AGE = 0.25
 MAX_VIDEO_SEND_DELAY = 0.25
+MAX_KEYFRAME_SEND_DELAY = 0.45
+
+
+class UdpVideoRate:
+    """Probe per viewer; a low estimate alone may just reflect our own sends."""
+    def __init__(self):
+        self.rate = 1_800_000
+        self.bad = self.good = self.silent = 0
+
+    def update(self, ceiling, loss=None, estimate=None):
+        self.rate = min(self.rate, ceiling)
+        self.silent = self.silent + 1 if loss is None else 0
+        if loss is None and self.bad and self.silent < 3:
+            # Browser reports are slower than the controller tick. A missing
+            # tick is not evidence that congestion has cleared.
+            return self.rate
+        if loss is not None and loss >= 2:
+            self.good = 0
+            self.bad += 1
+            if self.bad >= 2 or loss >= 10:
+                lower = int(self.rate * 0.78)
+                # The estimate can corroborate a reduction, but do not jump
+                # straight to an estimate measured during our own stall.
+                if estimate and estimate < lower:
+                    lower = max(int(self.rate * 0.65), int(estimate * 0.9))
+                self.rate = max(MIN_VIDEO_BITRATE, lower)
+        else:
+            self.bad = 0
+            self.good += 1
+            if self.good >= (3 if loss is None else 2):
+                self.rate = min(ceiling, self.rate + max(170_000, int(self.rate * 0.20)))
+                self.good = 0
+        return self.rate
 
 
 def capture_ntp(pts, time_base):
@@ -64,7 +97,16 @@ class TransportPacer:
     def queued_bytes(self):
         return sum(stream.get_write_buffer_size() for stream in self.buffers())
 
-    async def send(self, data, original, captured_at=None, discard=None):
+    def can_start(self, size, created, keyframe):
+        now = time.monotonic()
+        rate = self.bitrate() * 1.2 + 64_000
+        # Allow time for RTP headers, Windows timer granularity and keyframes,
+        # without increasing the long-term sending rate or building a backlog.
+        finish = max(now, self.deadline) + (size * 1.07 + 64) * 8 / rate
+        limit = MAX_KEYFRAME_SEND_DELAY if keyframe else MAX_VIDEO_SEND_DELAY
+        return finish + 0.015 <= created + limit
+
+    async def send(self, data, original, captured_at=None, discard=None, keyframe=False):
         # Audio and RTCP bypass the video pacer; a large video access unit must
         # never leave a 20 ms Opus packet waiting behind all its fragments.
         if len(data) < 12 or 192 <= data[1] <= 223 or int.from_bytes(data[8:12], 'big') in self.audio_ssrcs:
@@ -72,7 +114,7 @@ class TransportPacer:
             return True
         key = (int.from_bytes(data[8:12], 'big'), int.from_bytes(data[4:8], 'big'))
         if key in self.expired: return False
-        expires = (captured_at if captured_at is not None else time.monotonic()) + MAX_VIDEO_SEND_DELAY
+        expires = (captured_at if captured_at is not None else time.monotonic()) + (MAX_KEYFRAME_SEND_DELAY if keyframe else MAX_VIDEO_SEND_DELAY)
         def stale():
             if time.monotonic() < expires: return False
             if key not in self.expired:
@@ -116,20 +158,24 @@ def pace_peer(pc, bitrate, burst_seconds=0):
         if any(pacer.transport is transport for pacer in pacers): continue
         pacer = TransportPacer(transport, bitrate, audio_ssrcs, burst_seconds)
         original = transport._send_rtp
+        if burst_seconds:
+            for t in pc.getTransceivers():
+                if t.kind == 'video' and t.sender.transport is transport:
+                    t.sender.track.pacer = pacer
 
         async def send(data, original=original, pacer=pacer):
-            sample, track, captured_at = None, None, None
+            sample, track, captured_at, keyframe = None, None, None, False
             if len(data) >= 12 and not 192 <= data[1] <= 223:
                 ssrc, timestamp = int.from_bytes(data[8:12], 'big'), int.from_bytes(data[4:8], 'big')
                 track = tracks.get(ssrc)
                 ntp = getattr(track, 'capture_ntp', None)
                 key = (ssrc, timestamp)
                 if key not in captures:
-                    captures[key] = (ntp, getattr(track, 'send_monotonic', None))
+                    captures[key] = (ntp, getattr(track, 'send_monotonic', None), getattr(track, 'sending_keyframe', False))
                     while len(captures) > 1024: captures.pop(next(iter(captures)))
-                ntp, captured_at = captures[key]
+                ntp, captured_at, keyframe = captures[key]
                 if ntp: sample = ((ssrc, timestamp), ntp)
-            sent = await pacer.send(data, original, captured_at, getattr(track, 'discard_video', None))
+            sent = await pacer.send(data, original, captured_at, getattr(track, 'discard_video', None), keyframe)
             if sample and sent:
                 samples[sample[0]] = sample[1]
                 while len(samples) > 128: samples.pop(next(iter(samples)))

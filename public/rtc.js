@@ -1,9 +1,17 @@
 // The native backend sends host-media; the local page only receives remote-media.
 export const remoteVideoConstraints = { facingMode: 'user', width: { ideal: 640, max: 1280 }, height: { ideal: 360, max: 720 }, frameRate: { ideal: 15, max: 20 } };
 export const remoteVideoBitrate = 2000000;
+// A late viewer can recover without restarting anyone else's connection.
+export function videoRecovery(state, now, active, behind) {
+  if (!active || !behind) { state.since = state.requested = undefined; return; }
+  state.since ??= now;
+  if (now - state.since < 5000 || now - (state.restartAt ?? -Infinity) < 30000) return;
+  if (state.requested == null) { state.requested = now; return 'keyframe'; }
+  if (now - state.requested >= 8000) { state.restartAt = now; return 'restart'; }
+}
 export class MeetingRTC {
-  constructor({ send, stream = new MediaStream(), channel, initiate = false, receive = true, onTrack, onPeer, onRemove, onError = () => {} }) {
-    Object.assign(this, { send, stream, channel, initiate, receive, onTrack, onPeer, onRemove, onError }); this.peers = new Map();
+  constructor({ send, stream = new MediaStream(), channel, initiate = false, receive = true, onTrack, onPeer, onRemove, videoPlayer, onError = () => {} }) {
+    Object.assign(this, { send, stream, channel, initiate, receive, onTrack, onPeer, onRemove, videoPlayer, onError }); this.peers = new Map();
   }
   configure(self, iceServers = [], hostMedia) { if (self.id !== this.self?.id) this.clear(); this.self = self; this.iceServers = iceServers; this.udp = this.channel === 'host-media' && hostMedia?.transport === 'udp'; }
   add(info) {
@@ -11,7 +19,7 @@ export class MeetingRTC {
     if (this.peers.has(info.id)) return this.peers.get(info.id);
     if (!this.udp && !this.iceServers?.some(server => (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url => /^turns?:/.test(url)) && server.username && server.credential)) throw new Error('缺少服务器转发配置，请检查 TURN 服务');
     const pc = new RTCPeerConnection({ iceServers: this.udp ? [] : this.iceServers, iceTransportPolicy: this.udp ? 'all' : 'relay', bundlePolicy: 'max-bundle' });
-    const peer = { info, pc, state: 'connecting', media: { audio: false, video: false }, candidates: [], queue: Promise.resolve(), senders: {}, snapshot: {} }; this.peers.set(info.id, peer);
+    const peer = { info, pc, state: 'connecting', media: { audio: false, video: false }, candidates: [], queue: Promise.resolve(), senders: {}, snapshot: {}, recovery: {} }; this.peers.set(info.id, peer);
     const signal = data => this.send({ type: 'signal', to: info.id, channel: this.channel, data }); peer.signal = signal;
     pc.onicecandidate = ({ candidate }) => { if (candidate) signal({ candidate: candidate.toJSON() }); };
     pc.ontrack = ({ track, receiver }) => {
@@ -23,7 +31,7 @@ export class MeetingRTC {
       if (['failed', 'disconnected'].includes(peer.state)) peer.reconnect = setTimeout(() => {
         if (this.peers.get(info.id) !== peer) return;
         if (this.initiate) { this.remove(info.id); this.add(info); }
-        else signal({ restart: true });
+        else this.restartPeer(peer);
       }, peer.state === 'failed' ? 1000 : 5000);
     };
     this.onPeer?.(peer);
@@ -72,6 +80,14 @@ export class MeetingRTC {
       try { await sender.setParameters(params); } catch { /* Encoder parameters vary by browser. */ }
     }
   }
+  restartPeer(peer) {
+    if (this.peers.get(peer.info.id) !== peer) return;
+    this.remove(peer.info.id);
+    const replacement = this.add(peer.info);
+    if (!replacement) return;
+    replacement.recovery.restartAt = performance.now();
+    peer.signal({ restart: true });
+  }
   remove(id) { const peer = this.peers.get(id); if (!peer) return; this.peers.delete(id); clearTimeout(peer.reconnect); peer.pc.onconnectionstatechange = null; peer.pc.close(); this.onRemove?.(peer); }
   clear() { for (const id of [...this.peers.keys()]) this.remove(id); this.lastStats = []; }
   async stats() {
@@ -93,17 +109,27 @@ export class MeetingRTC {
         const receiver = peer.pc.getReceivers().find(r => r.track.kind === 'video');
         const sync = receiver?.getSynchronizationSources?.()[0];
         const arrivalLagMs = previous && sync && previous.rtpTimestamp != null && decoded > 0 ? Math.max(0, previous.arrivalLagMs + now - previous.now - ((sync.rtpTimestamp - previous.rtpTimestamp) >>> 0) / 90) : previous?.arrivalLagMs || 0;
+        const playback = this.videoPlayer?.()?.getVideoPlaybackQuality?.();
+        const displayed = playback ? playback.totalVideoFrames - playback.droppedVideoFrames : undefined;
+        const displayFps = displayed !== undefined && previous?.displayed !== undefined && elapsed && displayed >= previous.displayed ? (displayed - previous.displayed) / elapsed : undefined;
         const metrics = {
           width: video?.frameWidth || 0, height: video?.frameHeight || 0,
           incomingKbps: elapsed ? Math.max(0, bytes - previous.bytes) * 8 / elapsed / 1000 : 0,
+          displayFps,
           videoFps: elapsed ? decoded / elapsed : video?.framesPerSecond || 0,
           jitterBufferMs: emitted ? diff('jitterBufferDelay') / emitted * 1000 : 0,
           arrivalLagMs, decodeMs: decoded ? diff('totalDecodeTime') / decoded * 1000 : 0,
           lossPercent: diff('packetsReceived') + diff('packetsLost') ? diff('packetsLost') * 100 / (diff('packetsReceived') + diff('packetsLost')) : 0,
           rttMs: (pair?.currentRoundTripTime || 0) * 1000
         };
-        peer.snapshot.metrics = { now, video, bytes, rtpTimestamp: sync?.rtpTimestamp, arrivalLagMs };
-        if (this.channel === 'host-media' && this.receive && video) this.send({ type: 'media-stats', data: metrics });
+        peer.snapshot.metrics = { now, video, bytes, displayed, rtpTimestamp: sync?.rtpTimestamp, arrivalLagMs };
+        if (this.channel === 'host-media' && this.receive && video && this.peers.get(peer.info.id) === peer) {
+          this.send({ type: 'media-stats', data: metrics });
+          const active = document.visibilityState === 'visible' && peer.pc.connectionState === 'connected' && elapsed > 0 && elapsed < 8 && diff('packetsReceived') > 0;
+          const recovery = videoRecovery(peer.recovery, now, active, metrics.jitterBufferMs >= 1500 || (displayFps ?? metrics.videoFps) === 0);
+          if (recovery === 'keyframe') peer.signal({ keyframe: true });
+          if (recovery === 'restart') { this.restartPeer(peer); continue; }
+        }
         output.push({ id: peer.info.id, state: peer.pc.connectionState, transport: pair ? this.udp ? 'frp-udp' : relay ? 'relay' : 'p2p' : 'connecting', localCandidate: local?.candidateType, remoteCandidate: remote?.candidateType, remoteAddress: remote?.address, remotePort: remote?.port, relayProtocol: local?.relayProtocol, receivedAudio, receivedVideo, receivedBytes: bytes, rtt: pair?.currentRoundTripTime, ...metrics });
       } catch { /* The connection may close during collection. */ }
     }

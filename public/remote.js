@@ -29,7 +29,7 @@ const media = new LocalMedia(async () => {
 }, message => notify(message + '。仍可接收现场画面和声音。', true));
 const players = remotePlayers({ mainVideo: $('host-video'), audioContainer: $('remote-audio'), playback, monitor, onChange: renderVideo });
 const signal = message => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
-const rtc = new MeetingRTC({ channel: 'host-media', receive: true, send: signal, onTrack: (peer, track) => players.track(peer, track), onPeer: peer => { renderPeers(); renderVideo(); }, onRemove: peer => players.remove(peer), onError: error => notify('服务器转发连接异常：' + error.message, true) });
+const rtc = new MeetingRTC({ channel: 'host-media', receive: true, send: signal, videoPlayer: () => $('host-video'), onTrack: (peer, track) => players.track(peer, track), onPeer: peer => { renderPeers(); renderVideo(); }, onRemove: peer => players.remove(peer), onError: error => notify('服务器转发连接异常：' + error.message, true) });
 const sender = new MeetingRTC({ channel: 'remote-media', receive: false, stream: media.stream, send: signal, onError: error => notify(error.message, true) });
 const closeFullscreen = pageFullscreen($('host-stage'), $('host-fullscreen'));
 function renderVideo() {

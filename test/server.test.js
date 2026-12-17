@@ -178,12 +178,18 @@ test('relay signaling is restricted to the host; camera and microphone commands 
 });
 
 test('quality controls are validated and receiver diagnostics contain only bounded numbers', async t => {
-  const f = await fixture(t), host = await f.client({ agent: true }); await host.next('joined');
+  const f = await fixture(t), host = await f.client({ agent: true }), hostJoined = await host.next('joined');
   const cookie = cookieOf(await f.login()), { ticket } = await (await f.reserve(cookie)).json();
   const remote = await f.client({ cookie, ticket }), joined = await remote.next('joined');
+  const recovery = { type: 'signal', to: hostJoined.self.id, channel: 'host-media', data: { keyframe: true } };
+  remote.send({ ...recovery, channel: 'remote-media' });
+  remote.send(recovery);
+  assert.deepEqual(await host.next('signal'), { type: 'signal', from: joined.self.id, channel: 'host-media', data: { keyframe: true } });
+  remote.send(recovery);
   remote.send({ type: 'control', data: { type: 'video-profile', profile: '1080p60' } });
   remote.send({ type: 'control', data: { type: 'video-profile', profile: '1080p30', ignored: 'drop' } });
   assert.deepEqual((await host.next('control')).data, { type: 'video-profile', profile: '1080p30' });
-  remote.send({ type: 'media-stats', data: { incomingKbps: 600, rttMs: 40, jitterBufferMs: 30, lossPercent: -1, decodeMs: 'fake', secret: 'drop' } });
-  assert.deepEqual(await host.next('media-stats'), { type: 'media-stats', from: joined.self.id, data: { incomingKbps: 600, jitterBufferMs: 30, rttMs: 40 } });
+  remote.send({ type: 'media-stats', data: { incomingKbps: 600, displayFps: 29, rttMs: 40, jitterBufferMs: 30, lossPercent: -1, decodeMs: 'fake', secret: 'drop' } });
+  assert.deepEqual(await host.next('media-stats'), { type: 'media-stats', from: joined.self.id, data: { incomingKbps: 600, displayFps: 29, jitterBufferMs: 30, rttMs: 40 } });
+  assert.equal(host.inbox.some(message => message.type === 'signal'), false);
 });

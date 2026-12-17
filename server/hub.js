@@ -107,7 +107,7 @@ export function createHub(server, { hostKey, sessionFor, originAllowed, rate, ad
         if (agent && msg.type === 'media-reset') { for (const remote of connected()) send(remote.ws, { type: 'media-reset', from: peer.id }); return; }
         if (!agent && msg.type === 'media-stats' && host && msg.data && typeof msg.data === 'object') {
           const data = {};
-          for (const key of ['width', 'height', 'incomingKbps', 'videoFps', 'jitterBufferMs', 'arrivalLagMs', 'decodeMs', 'lossPercent', 'rttMs']) {
+          for (const key of ['width', 'height', 'incomingKbps', 'videoFps', 'displayFps', 'jitterBufferMs', 'arrivalLagMs', 'decodeMs', 'lossPercent', 'rttMs']) {
             if (Number.isFinite(msg.data[key]) && msg.data[key] >= 0 && msg.data[key] <= 1e9) data[key] = msg.data[key];
           }
           send(host.ws, { type: 'media-stats', from: peer.id, data }); return;
@@ -128,7 +128,10 @@ export function createHub(server, { hostKey, sessionFor, originAllowed, rate, ad
             if (!mediaCandidate(c.candidate, hostMedia, agent)) return;
             clean = { candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex } };
           } else if (data.media && msg.channel === 'remote-media' && !agent) clean = { media: { audio: data.media.audio === true, video: data.media.video === true } };
-          else if (data.restart === true && !agent) clean = { restart: true };
+          else if (data.keyframe === true && msg.channel === 'host-media' && !agent) {
+            const now = Date.now(); if (now - (peer.keyframeAt || 0) < 5000) return;
+            peer.keyframeAt = now; clean = { keyframe: true };
+          } else if (data.restart === true && !agent) clean = { restart: true };
           if (clean) send(target.ws, { type: 'signal', from: peer.id, channel: msg.channel, data: clean });
           return;
         }
