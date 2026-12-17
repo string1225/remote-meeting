@@ -25,12 +25,15 @@ const media = new LocalMedia(async () => {
   $('camera-toggle').textContent = media.has('video') ? '关闭我的摄像头' : '开启我的摄像头';
   $('microphone-toggle').textContent = media.has('audio') ? '关闭麦克风' : '开启麦克风';
   $('self-status').textContent = `我的摄像头${media.has('video') ? '已开启' : '已关闭'} · 麦克风${media.has('audio') ? '已开启' : '已关闭'}`;
-  await sender.sync();
+  await Promise.all([sender.sync(), peerAudio.sync()]);
 }, message => notify(message + '。仍可接收现场画面和声音。', true));
 const players = remotePlayers({ mainVideo: $('host-video'), audioContainer: $('remote-audio'), playback, monitor, onChange: renderVideo });
 const signal = message => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
 const rtc = new MeetingRTC({ channel: 'host-media', receive: true, send: signal, videoPlayer: () => $('host-video'), onTrack: (peer, track) => players.track(peer, track), onPeer: peer => { renderPeers(); renderVideo(); }, onRemove: peer => players.remove(peer), onError: error => notify('服务器转发连接异常：' + error.message, true) });
 const sender = new MeetingRTC({ channel: 'remote-media', receive: false, stream: media.stream, send: signal, onError: error => notify(error.message, true) });
+const peerPlayers = remotePlayers({ audioContainer: $('remote-audio'), playback, monitor });
+const peerAudio = new MeetingRTC({ channel: 'peer-audio', stream: media.stream, send: signal, onTrack: (peer, track) => peerPlayers.track(peer, track), onPeer: renderPeers, onRemove: peer => peerPlayers.remove(peer), onError: error => notify('远端语音连接异常：' + error.message, true) });
+const channels = new Map([rtc, sender, peerAudio].map(connection => [connection.channel, connection]));
 const closeFullscreen = pageFullscreen($('host-stage'), $('host-fullscreen'));
 function renderVideo() {
   const video = $('host-video');
@@ -70,8 +73,9 @@ function hostStatus(status) {
 function renderPeers() {
   $('people-count').textContent = peers.filter(p => p.role === 'remote').length + ' / 2 位远端';
   $('participants').replaceChildren(...peers.map(peer => {
-    const row = document.createElement('p'), link = rtc.peers.get(peer.id), own = peer.id === self?.id;
-    row.textContent = peer.name + ' · ' + (own ? '我' : link?.link || ({ connected: '音视频已连接', connecting: '正在连接音视频', failed: '服务器转发连接失败，请检查网络', disconnected: '正在重连' })[link?.state] || '已接入');
+    const row = document.createElement('p'), link = (peer.role === 'host' ? rtc : peerAudio).peers.get(peer.id), own = peer.id === self?.id;
+    const mediaLabel = peer.role === 'host' ? '音视频' : '语音';
+    row.textContent = peer.name + ' · ' + (own ? '我' : link?.link || ({ connected: mediaLabel + '已连接', connecting: '正在连接' + mediaLabel, failed: '服务器转发连接失败，请检查网络', disconnected: '正在重连' })[link?.state] || '已接入');
     const meter = own ? monitor.microphone : monitor.peerMeter(peer.id, received => {
       if (peer.role === 'host') return hostMedia.audio ? received : { status: '未开启' };
       const reading = microphoneReadings.get(peer.id) || peer.microphone;
@@ -91,7 +95,7 @@ function disconnect(leave = false) {
   const old = socket; socket = null; connected = false;
   if (leave) { if (old?.readyState === WebSocket.OPEN) old.send(JSON.stringify({ type: 'leave' })); ticket = null; sessionStorage.removeItem(storageKey); }
   old?.close(); control.setEnabled(false); renderButton();
-  peers = []; microphoneReadings.clear(); rtc.clear(); sender.clear(); closeFullscreen(); void media.stop(); monitor.reset(); renderPeers(); renderVideo();
+  peers = []; microphoneReadings.clear(); for (const channel of channels.values()) channel.clear(); closeFullscreen(); void media.stop(); monitor.reset(); renderPeers(); renderVideo();
 }
 function openSocket() {
   if (!wantConnect || !ticket) return;
@@ -105,16 +109,16 @@ function openSocket() {
     const message = JSON.parse(event.data);
     if (message.type === 'joined') {
       connected = true; retry = 0; peers = [message.self, ...message.peers];
-      self = message.self; rtc.configure(self, message.iceServers, message.hostMedia); sender.configure(self, message.iceServers);
+      self = message.self; for (const channel of channels.values()) channel.configure(self, message.iceServers, message.hostMedia);
       renderPeers();
-      for (const peer of message.peers) { rtc.add(peer); sender.add(peer); }
+      for (const peer of message.peers) for (const channel of channels.values()) channel.add(peer);
       $('signal-status').textContent = '● 已接入现场';
       hostStatus(message.hostState);
     } else if (message.type === 'host-state') hostStatus(message);
-    else if (message.type === 'peer-joined') { peers = [...peers.filter(p => p.id !== message.peer.id), message.peer]; rtc.add(message.peer); sender.add(message.peer); renderPeers(); }
-    else if (message.type === 'peer-left') { peers = peers.filter(p => p.id !== message.id); microphoneReadings.delete(message.id); rtc.remove(message.id); sender.remove(message.id); renderPeers(); }
+    else if (message.type === 'peer-joined') { peers = [...peers.filter(p => p.id !== message.peer.id), message.peer]; for (const channel of channels.values()) channel.add(message.peer); renderPeers(); }
+    else if (message.type === 'peer-left') { peers = peers.filter(p => p.id !== message.id); microphoneReadings.delete(message.id); for (const channel of channels.values()) channel.remove(message.id); renderPeers(); }
     else if (message.type === 'microphone-reading') microphoneReadings.set(message.id, message.microphone);
-    else if (message.type === 'signal') (message.channel === 'host-media' ? rtc : sender).signal(message.from, message.data);
+    else if (message.type === 'signal') channels.get(message.channel)?.signal(message.from, message.data);
     else if (message.type === 'media-reset') { sender.remove(message.from); const peer = peers.find(p => p.id === message.from); if (peer) sender.add(peer); }
     else if (message.type === 'error' || message.type === 'ended') {
       disconnect(true); notify(message.message, true);
@@ -126,7 +130,7 @@ function openSocket() {
   ws.onerror = () => {};
   ws.onclose = () => {
     clearTimeout(timeout); if (socket !== ws) return;
-    socket = null; connected = false; peers = []; microphoneReadings.clear(); rtc.clear(); sender.clear(); renderButton(); renderPeers(); renderVideo();
+    socket = null; connected = false; peers = []; microphoneReadings.clear(); for (const channel of channels.values()) channel.clear(); renderButton(); renderPeers(); renderVideo();
     $('signal-status').textContent = '控制连接中断，正在恢复…';
     if (wantConnect) reconnectTimer = setTimeout(openSocket, Math.min(1000 * 2 ** retry++, 5000));
   };

@@ -114,24 +114,31 @@ export function createHub(server, { hostKey, sessionFor, originAllowed, rate, ad
         }
         if (msg.type === 'signal') {
           const target = [host, ...connected()].find(p => p?.id === msg.to);
-          if (!target || target.role === peer.role || !['host-media', 'remote-media'].includes(msg.channel)) return;
+          if (!target || target === peer) return;
+          const peerAudio = msg.channel === 'peer-audio';
+          if (peerAudio ? (agent || target.role !== 'remote') : (target.role === peer.role || !['host-media', 'remote-media'].includes(msg.channel))) return;
           const data = msg.data; if (!data || typeof data !== 'object') return;
           const hostMedia = msg.channel === 'host-media' ? relayConfig().hostMedia : undefined;
+          const offers = peerAudio ? peer.id < target.id : agent;
           let clean;
           if (data.description) {
             const d = data.description;
-            if (d.type !== (agent ? 'offer' : 'answer') || typeof d.sdp !== 'string' || d.sdp.length > 48000) return fail('INVALID', '无效的媒体协商');
+            if (d.type !== (offers ? 'offer' : 'answer') || typeof d.sdp !== 'string' || d.sdp.length > 48000) return fail('INVALID', '无效的媒体协商');
+            if (peerAudio) {
+              const sections = d.sdp.match(/^m=\S+/gm);
+              if (sections?.length !== 1 || sections[0] !== 'm=audio') return fail('INVALID', '远端之间仅支持语音');
+            }
             clean = { description: { type: d.type, sdp: mediaSdp(d.sdp, hostMedia, agent) } };
           } else if (data.candidate) {
             const c = data.candidate;
             if (typeof c.candidate !== 'string' || c.candidate.length > 2048 || typeof c.sdpMid !== 'string' && c.sdpMid !== null || !Number.isInteger(c.sdpMLineIndex) || c.sdpMLineIndex < 0 || c.sdpMLineIndex > 10) return fail('INVALID', '无效的连接地址');
-            if (!mediaCandidate(c.candidate, hostMedia, agent)) return;
+            if ((peerAudio && c.sdpMLineIndex !== 0) || !mediaCandidate(c.candidate, hostMedia, agent)) return;
             clean = { candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex } };
           } else if (data.media && msg.channel === 'remote-media' && !agent) clean = { media: { audio: data.media.audio === true, video: data.media.video === true } };
           else if (data.keyframe === true && msg.channel === 'host-media' && !agent) {
             const now = Date.now(); if (now - (peer.keyframeAt || 0) < 5000) return;
             peer.keyframeAt = now; clean = { keyframe: true };
-          } else if (data.restart === true && !agent) clean = { restart: true };
+          } else if (data.restart === true && !offers) clean = { restart: true };
           if (clean) send(target.ws, { type: 'signal', from: peer.id, channel: msg.channel, data: clean });
           return;
         }

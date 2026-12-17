@@ -73,7 +73,7 @@ export function remotePlayers({ container, audioContainer, playback, monitor, ma
   function ensure(peer) {
     if (peers.has(peer.info.id)) return peers.get(peer.info.id);
     let video = mainVideo, card, empty, closeFullscreen;
-    if (!video) {
+    if (!video && container) {
       card = document.createElement('article'); card.className = 'remote-person'; card.dataset.peer = peer.info.id;
       const heading = document.createElement('div'); heading.className = 'panel-heading';
       const name = document.createElement('h3'); name.textContent = peer.info.name;
@@ -88,18 +88,19 @@ export function remotePlayers({ container, audioContainer, playback, monitor, ma
   return {
     track(peer, track) {
       const entry = ensure(peer);
-      entry.video.addEventListener('loadeddata', onChange, { once: true });
-      if (track.kind === 'video') { preview(entry.video, track); if (entry.empty) entry.empty.hidden = true; }
+      entry.video?.addEventListener('loadeddata', onChange, { once: true });
+      if (track.kind === 'video') { if (entry.video) preview(entry.video, track); if (entry.empty) entry.empty.hidden = true; }
       else {
-        if (!entry.audio) { entry.audio = document.createElement('audio'); entry.audio.autoplay = true; audioContainer.append(entry.audio); }
+        if (!entry.audio) { entry.audio = document.createElement('audio'); entry.audio.dataset.role = peer.info.role; entry.audio.autoplay = true; audioContainer.append(entry.audio); }
         entry.audio.srcObject = new MediaStream([track]); playback.add(entry.audio); monitor?.removeRemote(peer.info.id); monitor?.addRemote(peer.info.id, entry.audio.srcObject, entry.audio);
       }
       track.onmute = track.onunmute = () => onChange(); onChange();
     },
-    update(peer) { const entry = peers.get(peer.info.id); if (entry) { entry.video.hidden = !peer.media.video; if (entry.empty) entry.empty.hidden = peer.media.video && !!entry.video.srcObject; } onChange(); },
+    update(peer) { const entry = peers.get(peer.info.id); if (entry?.video) { entry.video.hidden = !peer.media.video; if (entry.empty) entry.empty.hidden = peer.media.video && !!entry.video.srcObject; } onChange(); },
     remove(peer) {
       const entry = peers.get(peer.info.id); if (!entry) return;
-      entry.closeFullscreen?.(); entry.video.srcObject = null; entry.video.removeAttribute('src'); delete entry.video.dataset.remoteAudio;
+      entry.closeFullscreen?.();
+      if (entry.video) { entry.video.srcObject = null; entry.video.removeAttribute('src'); delete entry.video.dataset.remoteAudio; }
       if (entry.audio) { entry.audio.srcObject = null; entry.audio.removeAttribute('src'); entry.audio.remove(); }
       entry.card?.remove(); monitor?.removeRemote(peer.info.id); peers.delete(peer.info.id); playback.refresh(); onChange();
     },

@@ -12,17 +12,20 @@ export function videoRecovery(state, now, active, behind) {
 export class MeetingRTC {
   constructor({ send, stream = new MediaStream(), channel, initiate = false, receive = true, onTrack, onPeer, onRemove, videoPlayer, onError = () => {} }) {
     Object.assign(this, { send, stream, channel, initiate, receive, onTrack, onPeer, onRemove, videoPlayer, onError }); this.peers = new Map();
+    this.peerAudio = channel === 'peer-audio';
   }
   configure(self, iceServers = [], hostMedia) { if (self.id !== this.self?.id) this.clear(); this.self = self; this.iceServers = iceServers; this.udp = this.channel === 'host-media' && hostMedia?.transport === 'udp'; }
   add(info) {
-    if (!this.self || info.id === this.self.id || info.role === this.self.role) return;
+    if (!this.self || info.id === this.self.id || (this.peerAudio ? this.self.role !== 'remote' || info.role !== 'remote' : info.role === this.self.role)) return;
     if (this.peers.has(info.id)) return this.peers.get(info.id);
     if (!this.udp && !this.iceServers?.some(server => (Array.isArray(server.urls) ? server.urls : [server.urls]).some(url => /^turns?:/.test(url)) && server.username && server.credential)) throw new Error('缺少服务器转发配置，请检查 TURN 服务');
     const pc = new RTCPeerConnection({ iceServers: this.udp ? [] : this.iceServers, iceTransportPolicy: this.udp ? 'all' : 'relay', bundlePolicy: 'max-bundle' });
-    const peer = { info, pc, state: 'connecting', media: { audio: false, video: false }, candidates: [], queue: Promise.resolve(), senders: {}, snapshot: {}, recovery: {} }; this.peers.set(info.id, peer);
-    const signal = data => this.send({ type: 'signal', to: info.id, channel: this.channel, data }); peer.signal = signal;
+    const initiates = this.peerAudio ? this.self.id < info.id : this.initiate;
+    const peer = { info, pc, initiates, state: 'connecting', media: { audio: false, video: false }, candidates: [], queue: Promise.resolve(), senders: {}, snapshot: {}, recovery: {} }; this.peers.set(info.id, peer);
+    const signal = data => { if (this.peers.get(info.id) === peer) this.send({ type: 'signal', to: info.id, channel: this.channel, data }); }; peer.signal = signal;
     pc.onicecandidate = ({ candidate }) => { if (candidate) signal({ candidate: candidate.toJSON() }); };
     pc.ontrack = ({ track, receiver }) => {
+      if (this.peers.get(info.id) !== peer) return;
       if (track.kind === 'video') try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0; if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0; } catch {}
       peer.media[track.kind] = true; this.onTrack?.(peer, track); this.onPeer?.(peer);
     };
@@ -30,16 +33,30 @@ export class MeetingRTC {
       peer.state = pc.connectionState; this.onPeer?.(peer); clearTimeout(peer.reconnect);
       if (['failed', 'disconnected'].includes(peer.state)) peer.reconnect = setTimeout(() => {
         if (this.peers.get(info.id) !== peer) return;
-        if (this.initiate) { this.remove(info.id); this.add(info); }
+        if (this.peerAudio) {
+          if (peer.initiates) this.signal(info.id, { restart: true });
+          else signal({ restart: true });
+        } else if (peer.initiates) { this.remove(info.id); this.add(info); }
         else this.restartPeer(peer);
       }, peer.state === 'failed' ? 1000 : 5000);
     };
     this.onPeer?.(peer);
-    if (this.initiate) {
-      for (const kind of ['video', 'audio']) pc.addTransceiver(kind, { direction: 'recvonly' });
-      peer.queue = pc.createOffer().then(async offer => { await pc.setLocalDescription(offer); signal({ description: pc.localDescription }); }).catch(this.onError);
+    if (peer.initiates) {
+      if (this.peerAudio) {
+        peer.senders.audio = pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
+        peer.queue = peer.senders.audio.replaceTrack(this.liveTrack('audio')).then(() => this.offer(peer)).catch(error => { if (pc.signalingState !== 'closed') this.onError(error); });
+      } else {
+        for (const kind of ['video', 'audio']) pc.addTransceiver(kind, { direction: 'recvonly' });
+        peer.queue = this.offer(peer).catch(this.onError);
+      }
     }
     return peer;
+  }
+  liveTrack(kind) { return this.stream.getTracks().find(track => track.kind === kind && track.readyState === 'live') || null; }
+  async offer(peer, iceRestart = false) {
+    if (peer.pc.signalingState !== 'stable') return;
+    await peer.pc.setLocalDescription(await peer.pc.createOffer({ iceRestart }));
+    peer.signal({ description: peer.pc.localDescription });
   }
   signal(id, data) {
     const peer = this.peers.get(id); if (!peer) return;
@@ -50,23 +67,27 @@ export class MeetingRTC {
         for (const c of peer.candidates.splice(0)) await peer.pc.addIceCandidate(c);
         if (data.description.type === 'offer') {
           for (const t of peer.pc.getTransceivers()) {
-            t.direction = this.receive ? 'recvonly' : 'sendonly';
-            if (!this.receive) { peer.senders[t.receiver.track.kind] = t.sender; await t.sender.replaceTrack(this.stream.getTracks().find(track => track.kind === t.receiver.track.kind) || null); }
+            t.direction = this.peerAudio ? 'sendrecv' : this.receive ? 'recvonly' : 'sendonly';
+            if (this.peerAudio || !this.receive) { peer.senders[t.receiver.track.kind] = t.sender; await t.sender.replaceTrack(this.liveTrack(t.receiver.track.kind)); }
           }
-          await peer.pc.setLocalDescription(await peer.pc.createAnswer()); await this.limit(peer); peer.signal({ description: peer.pc.localDescription });
+          await peer.pc.setLocalDescription(await peer.pc.createAnswer()); peer.signal({ description: peer.pc.localDescription }); await this.limit(peer);
           if (!this.receive) peer.signal({ media: this.flags() });
-        }
+        } else if (this.peerAudio) await this.limit(peer);
       } else if (data.candidate) {
         if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(data.candidate); else peer.candidates.push(data.candidate);
       } else if (data.media) { peer.media = data.media; this.onPeer?.(peer); }
-      else if (data.restart && this.initiate) { this.remove(id); this.add(peer.info); }
+      else if (data.restart && peer.initiates) {
+        if (this.peerAudio) await this.offer(peer, true);
+        else { this.remove(id); this.add(peer.info); }
+      }
     }).catch(error => { if (peer.pc.signalingState !== 'closed') this.onError(error); });
   }
   flags() { return Object.fromEntries(['audio', 'video'].map(kind => [kind, this.stream.getTracks().some(t => t.kind === kind && t.readyState === 'live')])); }
   async sync() {
     for (const peer of this.peers.values()) {
-      for (const [kind, sender] of Object.entries(peer.senders)) await sender.replaceTrack(this.stream.getTracks().find(t => t.kind === kind && t.readyState === 'live') || null);
-      if (!this.receive) { peer.signal({ media: this.flags() }); await this.limit(peer); }
+      for (const [kind, sender] of Object.entries(peer.senders)) await sender.replaceTrack(this.liveTrack(kind));
+      if (!this.receive) peer.signal({ media: this.flags() });
+      if (this.peerAudio || !this.receive) await this.limit(peer);
     }
   }
   async limit(peer) {
@@ -86,7 +107,7 @@ export class MeetingRTC {
     const replacement = this.add(peer.info);
     if (!replacement) return;
     replacement.recovery.restartAt = performance.now();
-    peer.signal({ restart: true });
+    replacement.signal({ restart: true });
   }
   remove(id) { const peer = this.peers.get(id); if (!peer) return; this.peers.delete(id); clearTimeout(peer.reconnect); peer.pc.onconnectionstatechange = null; peer.pc.close(); this.onRemove?.(peer); }
   clear() { for (const id of [...this.peers.keys()]) this.remove(id); this.lastStats = []; }

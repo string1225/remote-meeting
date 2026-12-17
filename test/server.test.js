@@ -96,7 +96,7 @@ test('remote reconnect and host reconnect keep the persistent access model', asy
   assert.equal((await remote.next('peer-joined')).peer.role, 'host');
 });
 
-test('microphone readings identify the authenticated sender without enabling remote-to-remote media', async t => {
+test('microphone readings identify the authenticated sender and do not reuse the host media route', async t => {
   const f = await fixture(t); const host = await f.client({ agent: true }); await host.next('joined');
   const firstCookie = cookieOf(await f.login()), secondCookie = cookieOf(await f.login());
   const { ticket: firstTicket } = await (await f.reserve(firstCookie)).json(), { ticket: secondTicket } = await (await f.reserve(secondCookie)).json();
@@ -117,6 +117,41 @@ test('microphone readings identify the authenticated sender without enabling rem
   const returned = await second.next('peer-joined');
   assert.equal(returned.peer.id, firstJoined.self.id);
   assert.equal(returned.peer.microphone, undefined);
+});
+
+test('the remote voice channel admits one audio section and only TURN candidates between different remotes', async t => {
+  const f = await fixture(t); const host = await f.client({ agent: true }); const hostId = (await host.next('joined')).self.id;
+  async function joinRemote() {
+    const cookie = cookieOf(await f.login()), { ticket } = await (await f.reserve(cookie)).json();
+    const remote = await f.client({ cookie, ticket });
+    return { ...remote, id: (await remote.next('joined')).self.id };
+  }
+  const first = await joinRemote(), second = await joinRemote();
+  const [offerer, answerer] = first.id < second.id ? [first, second] : [second, first];
+  const signal = (from, to, data) => from.send({ type: 'signal', to, channel: 'peer-audio', data });
+  const relay = 'candidate:1 1 UDP 1 203.0.113.1 3478 typ relay', direct = 'candidate:2 1 UDP 1 192.0.2.1 1234 typ host';
+  const audioSdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n';
+  const offer = { description: { type: 'offer', sdp: `${audioSdp}a=${direct}\r\na=${relay}\r\n` } };
+  signal(host, answerer.id, offer);
+  signal(offerer, offerer.id, offer);
+  signal(offerer, hostId, offer);
+  signal(offerer, answerer.id, offer);
+  const forwarded = await answerer.next('signal');
+  assert.deepEqual(forwarded, { type: 'signal', from: offerer.id, channel: 'peer-audio', data: { description: { type: 'offer', sdp: `${audioSdp}a=${relay}\r\n` } } });
+  const answer = { description: { type: 'answer', sdp: audioSdp } };
+  signal(answerer, offerer.id, answer);
+  assert.deepEqual((await offerer.next('signal')).data, answer);
+  const candidate = { candidate: relay, sdpMid: '0', sdpMLineIndex: 0 };
+  signal(answerer, offerer.id, { candidate: { ...candidate, candidate: direct } });
+  signal(answerer, offerer.id, { candidate: { ...candidate, sdpMLineIndex: 1 } });
+  signal(answerer, offerer.id, { candidate });
+  assert.deepEqual((await offerer.next('signal')).data, { candidate });
+  signal(answerer, offerer.id, { restart: true });
+  assert.deepEqual((await offerer.next('signal')).data, { restart: true });
+  signal(offerer, answerer.id, { description: { type: 'offer', sdp: audioSdp + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' } });
+  assert.equal((await offerer.next('error')).code, 'INVALID');
+  assert.equal(host.inbox.some(message => message.type === 'signal'), false);
+  assert.equal(answerer.inbox.some(message => message.type === 'signal'), false);
 });
 
 test('account roles and password reset disconnect only that user, preserving the other participant', async t => {
