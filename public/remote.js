@@ -9,6 +9,7 @@ const $ = id => document.getElementById(id), base = new URL('./', location.href)
 let socket, ticket, connected = false, wantConnect = false, joining = false, reconnectTimer, requestTimer, messageTimer, retry = 0, state = 'offline', peers = [];
 const storageKey = 'camera-control-ticket';
 let hostMedia = {}, self;
+const microphoneReadings = new Map();
 function notify(text, error = false) {
   clearTimeout(messageTimer); $('message').textContent = text; $('message').className = error ? 'error' : ''; $('message').hidden = false;
   messageTimer = setTimeout(() => { $('message').hidden = true; }, error ? 12000 : 5000);
@@ -16,7 +17,7 @@ function notify(text, error = false) {
 const accounts = initAccounts(notify);
 initWakeControls(accounts, notify);
 const micConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-const monitor = createAudioMonitor({ container: $('remote-audio-monitor'), onError: message => notify(message, true), requestMicrophone: () => navigator.mediaDevices.getUserMedia({ audio: micConstraints, video: false }) });
+const monitor = createAudioMonitor({ container: $('remote-audio-monitor'), participantMicrophone: true, onError: message => notify(message, true), requestMicrophone: () => navigator.mediaDevices.getUserMedia({ audio: micConstraints, video: false }) });
 const playback = createPlaybackControls({ button: $('play-audio'), container: $('remote-audio'), activate: monitor.activate, onError: message => notify(message, true) });
 const media = new LocalMedia(async () => {
   preview($('self-video'), media.stream.getVideoTracks()[0]); $('self-empty').hidden = media.has('video');
@@ -69,8 +70,16 @@ function hostStatus(status) {
 function renderPeers() {
   $('people-count').textContent = peers.filter(p => p.role === 'remote').length + ' / 2 位远端';
   $('participants').replaceChildren(...peers.map(peer => {
-    const row = document.createElement('p'), link = rtc.peers.get(peer.id);
-    row.textContent = peer.name + ' · ' + (peer.id === self?.id ? '我' : link?.link || ({ connected: '音视频已连接', connecting: '正在连接音视频', failed: '服务器转发连接失败，请检查网络', disconnected: '正在重连' })[link?.state] || '已接入'); return row;
+    const row = document.createElement('p'), link = rtc.peers.get(peer.id), own = peer.id === self?.id;
+    row.textContent = peer.name + ' · ' + (own ? '我' : link?.link || ({ connected: '音视频已连接', connecting: '正在连接音视频', failed: '服务器转发连接失败，请检查网络', disconnected: '正在重连' })[link?.state] || '已接入');
+    const meter = own ? monitor.microphone : monitor.peerMeter(peer.id, received => {
+      if (peer.role === 'host') return hostMedia.audio ? received : { status: '未开启' };
+      const reading = microphoneReadings.get(peer.id) || peer.microphone;
+      if (!reading) return { status: '待确认' };
+      return reading.enabled ? { level: reading.level, status: reading.level === null ? '已开启' : '' } : { status: '未开启' };
+    });
+    const entry = document.createElement('div'); entry.className = 'participant'; entry.dataset.role = peer.role;
+    entry.append(row, meter); return entry;
   }));
 }
 async function api(path, method = 'GET') {
@@ -82,7 +91,7 @@ function disconnect(leave = false) {
   const old = socket; socket = null; connected = false;
   if (leave) { if (old?.readyState === WebSocket.OPEN) old.send(JSON.stringify({ type: 'leave' })); ticket = null; sessionStorage.removeItem(storageKey); }
   old?.close(); control.setEnabled(false); renderButton();
-  rtc.clear(); sender.clear(); closeFullscreen(); void media.stop(); monitor.reset(); renderVideo();
+  peers = []; microphoneReadings.clear(); rtc.clear(); sender.clear(); closeFullscreen(); void media.stop(); monitor.reset(); renderPeers(); renderVideo();
 }
 function openSocket() {
   if (!wantConnect || !ticket) return;
@@ -95,14 +104,16 @@ function openSocket() {
     if (socket !== ws) return;
     const message = JSON.parse(event.data);
     if (message.type === 'joined') {
-      connected = true; retry = 0; peers = [message.self, ...message.peers]; renderPeers();
+      connected = true; retry = 0; peers = [message.self, ...message.peers];
       self = message.self; rtc.configure(self, message.iceServers, message.hostMedia); sender.configure(self, message.iceServers);
+      renderPeers();
       for (const peer of message.peers) { rtc.add(peer); sender.add(peer); }
       $('signal-status').textContent = '● 已接入现场';
       hostStatus(message.hostState);
     } else if (message.type === 'host-state') hostStatus(message);
     else if (message.type === 'peer-joined') { peers = [...peers.filter(p => p.id !== message.peer.id), message.peer]; rtc.add(message.peer); sender.add(message.peer); renderPeers(); }
-    else if (message.type === 'peer-left') { peers = peers.filter(p => p.id !== message.id); rtc.remove(message.id); sender.remove(message.id); renderPeers(); }
+    else if (message.type === 'peer-left') { peers = peers.filter(p => p.id !== message.id); microphoneReadings.delete(message.id); rtc.remove(message.id); sender.remove(message.id); renderPeers(); }
+    else if (message.type === 'microphone-reading') microphoneReadings.set(message.id, message.microphone);
     else if (message.type === 'signal') (message.channel === 'host-media' ? rtc : sender).signal(message.from, message.data);
     else if (message.type === 'media-reset') { sender.remove(message.from); const peer = peers.find(p => p.id === message.from); if (peer) sender.add(peer); }
     else if (message.type === 'error' || message.type === 'ended') {
@@ -115,7 +126,7 @@ function openSocket() {
   ws.onerror = () => {};
   ws.onclose = () => {
     clearTimeout(timeout); if (socket !== ws) return;
-    socket = null; connected = false; rtc.clear(); sender.clear(); renderButton(); renderVideo();
+    socket = null; connected = false; peers = []; microphoneReadings.clear(); rtc.clear(); sender.clear(); renderButton(); renderPeers(); renderVideo();
     $('signal-status').textContent = '控制连接中断，正在恢复…';
     if (wantConnect) reconnectTimer = setTimeout(openSocket, Math.min(1000 * 2 ** retry++, 5000));
   };
@@ -135,13 +146,13 @@ async function activate() {
 document.addEventListener('account-change', () => {
   if (accounts.current()) { wantConnect = true; void activate(); }
   else {
-    wantConnect = false; disconnect(true); peers = []; state = 'offline';
-    $('lobby').hidden = false; $('meeting').hidden = true; document.body.classList.remove('control-active'); renderPeers();
+    wantConnect = false; disconnect(true); state = 'offline';
+    $('lobby').hidden = false; $('meeting').hidden = true; document.body.classList.remove('control-active');
   }
 });
 $('setup-form').onsubmit = async event => { event.preventDefault(); try { await accounts.ensureLoggedIn(); } catch (error) { notify(error.message, true); } };
 $('join-button').onclick = () => { wantConnect = true; void activate(); };
-$('leave').onclick = () => { wantConnect = false; disconnect(true); peers = []; renderPeers(); $('signal-status').textContent = '通话已退出'; };
+$('leave').onclick = () => { wantConnect = false; disconnect(true); $('signal-status').textContent = '通话已退出'; };
 $('camera-toggle').onclick = () => { if (connected) void media.set('video', !media.has('video'), remoteVideoConstraints); };
 $('microphone-toggle').onclick = () => { if (connected) { void monitor.activate(); void media.set('audio', !media.has('audio'), micConstraints); } };
 $('host-camera-toggle').onclick = () => {
@@ -157,6 +168,9 @@ const poll = setInterval(async () => {
   catch (error) { if (error.status === 401) await accounts.refresh(); }
 }, 10000);
 const statsTimer = setInterval(() => void rtc.stats(), 3000);
-window.addEventListener('pagehide', () => { wantConnect = false; clearInterval(poll); clearInterval(statsTimer); disconnect(); control.dispose(); monitor.dispose(); });
+const microphoneTimer = setInterval(() => {
+  if (connected) signal({ type: 'microphone-reading', enabled: media.has('audio'), level: monitor.microphoneLevel() });
+}, 400);
+window.addEventListener('pagehide', () => { wantConnect = false; clearInterval(poll); clearInterval(statsTimer); clearInterval(microphoneTimer); disconnect(); control.dispose(); monitor.dispose(); });
 window.controlDiagnostics = () => ({ connected, state, view: control.view, localMedia: sender.flags(), rtc: [...rtc.peers.values()].map(peer => ({ id: peer.info.id, state: peer.state, media: peer.media })) });
 window.meetingStats = () => rtc.lastStats || [];

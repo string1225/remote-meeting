@@ -6,7 +6,7 @@ import { compositeSettings, videoProfiles } from '../host/composite.js';
 import { mediaCandidate, mediaSdp } from './relay.js';
 
 const error = (status, message) => Object.assign(new Error(message), { status });
-const describe = p => ({ id: p.id, role: p.role, name: p.name });
+const describe = p => ({ id: p.id, role: p.role, name: p.name, ...(p.microphone && { microphone: p.microphone }) });
 
 export function createHub(server, { hostKey, sessionFor, originAllowed, rate, address, relayConfig, reconnectMs = 30000 }) {
   if (typeof hostKey !== 'string' || hostKey.length < 32 || hostKey.startsWith('replace-')) throw new Error('HOST_AGENT_KEY must contain at least 32 random characters');
@@ -72,7 +72,7 @@ export function createHub(server, { hostKey, sessionFor, originAllowed, rate, ad
           if (msg.type !== 'join' || !reservation || !session || reservation.sessionKey !== session.key) return fail('AUTH', '登录或连接凭据已失效，请重新连接');
           if (reservation.ws) return fail('FULL', '此连接已在使用');
           if (!host) return fail('HOST_OFFLINE', '现场主机离线，请等待主机上线');
-          peer = reservation; peer.ws = ws; peer.request = req;
+          peer = reservation; peer.ws = ws; peer.request = req; peer.microphone = null; peer.microphoneReportedAt = 0;
           clearTimeout(joinTimer);
           // Refresh an idle host before it creates connections for a new remote.
           send(host.ws, { type: 'ice-config', ...relayConfig() });
@@ -82,6 +82,17 @@ export function createHub(server, { hostKey, sessionFor, originAllowed, rate, ad
         }
         if (!agent && !sessionFor(req)) return detach(peer, '登录已失效，请重新登录');
         if (msg.type === 'leave' && !agent) return detach(peer);
+        if (msg.type === 'microphone-reading' && !agent) {
+          const now = Date.now();
+          if (typeof msg.enabled !== 'boolean' || now - peer.microphoneReportedAt < 200) return;
+          if (msg.level !== null && (!Number.isFinite(msg.level) || msg.level < 0 || msg.level > 1)) return;
+          peer.microphoneReportedAt = now;
+          const microphone = { enabled: msg.enabled, level: msg.enabled ? msg.level : null };
+          if (peer.microphone?.enabled === microphone.enabled && peer.microphone.level === microphone.level) return;
+          peer.microphone = microphone;
+          for (const remote of connected()) if (remote !== peer) send(remote.ws, { type: 'microphone-reading', id: peer.id, microphone });
+          return;
+        }
         if (msg.type === 'host-state' && agent) {
           if (!['idle', 'starting', 'capturing', 'error'].includes(msg.state)) return;
           hostState = { state: msg.state, message: String(msg.message || '').slice(0, 240), cameras: (Array.isArray(msg.cameras) ? msg.cameras : []).slice(0, 2).map((c, index) => ({ camera: index, label: String(c.label || '').slice(0, 100), width: Math.max(0, Math.min(32768, Number(c.width) || 0)), height: Math.max(0, Math.min(32768, Number(c.height) || 0)), frameRate: Math.max(0, Math.min(120, Number(c.frameRate) || 0)) })) };

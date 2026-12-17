@@ -96,6 +96,29 @@ test('remote reconnect and host reconnect keep the persistent access model', asy
   assert.equal((await remote.next('peer-joined')).peer.role, 'host');
 });
 
+test('microphone readings identify the authenticated sender without enabling remote-to-remote media', async t => {
+  const f = await fixture(t); const host = await f.client({ agent: true }); await host.next('joined');
+  const firstCookie = cookieOf(await f.login()), secondCookie = cookieOf(await f.login());
+  const { ticket: firstTicket } = await (await f.reserve(firstCookie)).json(), { ticket: secondTicket } = await (await f.reserve(secondCookie)).json();
+  const first = await f.client({ cookie: firstCookie, ticket: firstTicket }); const firstJoined = await first.next('joined');
+  first.send({ type: 'microphone-reading', enabled: true, level: 0.25 });
+  first.send({ type: 'control', data: { type: 'camera-stop' } }); await host.next('control');
+  const second = await f.client({ cookie: secondCookie, ticket: secondTicket }); const secondJoined = await second.next('joined');
+  assert.deepEqual(secondJoined.peers.find(peer => peer.id === firstJoined.self.id).microphone, { enabled: true, level: 0.25 });
+
+  second.send({ type: 'signal', to: firstJoined.self.id, channel: 'remote-media', data: { media: { audio: true } } });
+  second.send({ type: 'microphone-reading', enabled: true, level: 2 });
+  second.send({ type: 'microphone-reading', id: firstJoined.self.id, enabled: false, level: 0.25 });
+  assert.deepEqual(await first.next('microphone-reading'), { type: 'microphone-reading', id: secondJoined.self.id, microphone: { enabled: false, level: null } });
+  assert.equal(first.inbox.some(message => message.type === 'signal'), false);
+
+  first.ws.terminate(); await second.next('peer-left');
+  const rejoined = await f.client({ cookie: firstCookie, ticket: firstTicket }); await rejoined.next('joined');
+  const returned = await second.next('peer-joined');
+  assert.equal(returned.peer.id, firstJoined.self.id);
+  assert.equal(returned.peer.microphone, undefined);
+});
+
 test('account roles and password reset disconnect only that user, preserving the other participant', async t => {
   const f = await fixture(t); const host = await f.client({ agent: true }); const hj = await host.next('joined');
   const login = await f.login(), admin = cookieOf(login), administrator = (await login.json()).user;

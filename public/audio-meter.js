@@ -20,14 +20,15 @@ function levelMeter(label, compact = false) {
 
 // Analyser branches end in a silent gain: microphone monitoring never plays
 // back locally, and received streams are played only by their media elements.
-export function createAudioMonitor({ container, requestMicrophone, onError = () => {} }) {
+export function createAudioMonitor({ container, requestMicrophone, participantMicrophone = false, onError = () => {} }) {
   let context, silent, mic, preview, micRequest = 0, speakerRequest = 0, requesting = false, tone;
   const remotes = new Map(), peerMeters = new Set();
   const element = document.createElement('section'); element.className = 'audio-monitor'; element.setAttribute('aria-label', '本机声音检测');
   const levels = document.createElement('div'); levels.className = 'audio-local-levels';
-  const microphone = levelMeter('本机麦克风'), speaker = levelMeter('扬声器播放');
+  const microphone = levelMeter('本机麦克风', participantMicrophone), speaker = levelMeter('扬声器播放');
   microphone.element.dataset.audioKind = 'microphone'; speaker.element.dataset.audioKind = 'speaker';
-  levels.append(microphone.element, speaker.element);
+  if (!participantMicrophone) levels.append(microphone.element);
+  levels.append(speaker.element);
   const actions = document.createElement('div'); actions.className = 'audio-test-actions';
   const testMic = document.createElement('button'), testSpeaker = document.createElement('button');
   for (const button of [testMic, testSpeaker]) { button.type = 'button'; button.className = 'secondary'; }
@@ -90,6 +91,7 @@ export function createAudioMonitor({ container, requestMicrophone, onError = () 
     const tracks = mic?.stream.getAudioTracks() || [];
     if (!tracks.some(track => track.readyState === 'live')) return requesting ? '申请中' : '未开启';
     if (!tracks.some(track => track.enabled)) return '已静音';
+    if (tracks.every(track => track.muted)) return '暂无输入';
     if (context?.state !== 'running') return '待启用';
     return '';
   }
@@ -107,7 +109,9 @@ export function createAudioMonitor({ container, requestMicrophone, onError = () 
     speaker.render(Math.min(1, Math.sqrt(output)), !tone && muted ? '已静音' : context?.state !== 'running' && remotes.size ? '待启用' : !playing ? remotes.size ? '待播放' : '无播放' : '');
     for (const meter of peerMeters) {
       if (!meter.element.isConnected) { peerMeters.delete(meter); continue; }
-      meter.render(meter.owner === 'local' ? micLevel : Math.sqrt(values.get(meter.owner) || 0), meter.owner === 'local' ? micStatus : !values.has(meter.owner) ? '待接收' : context?.state !== 'running' ? '待启用' : '');
+      const remoteReading = { level: Math.sqrt(values.get(meter.owner) || 0), status: !values.has(meter.owner) ? '待接收' : context?.state !== 'running' ? '待启用' : '' };
+      const { level, status } = meter.read?.(remoteReading) || remoteReading;
+      meter.render(level, status);
     }
   }
   const interval = setInterval(update, 100); update();
@@ -118,10 +122,11 @@ export function createAudioMonitor({ container, requestMicrophone, onError = () 
     update();
   }
   return {
-    element, activate, stopPreview, setMicrophone, reset,
+    element, activate, stopPreview, setMicrophone, reset, microphone: microphone.element,
+    microphoneLevel() { return !preview && !micState() ? Math.round(sample(mic) * 1000) / 1000 : null; },
     addRemote(owner, stream, player) { if (!stream.getAudioTracks().length || remotes.has(stream.id)) return; remotes.set(stream.id, { ...analyse(stream), owner, player }); },
     removeRemote(owner) { for (const [id, remote] of remotes) if (remote.owner === owner) { detach(remote); remotes.delete(id); } update(); },
-    peerMeter(owner, label = '麦克风') { const meter = { ...levelMeter(label, true), owner }; peerMeters.add(meter); return meter.element; },
+    peerMeter(owner, read) { const meter = { ...levelMeter('麦克风', true), owner, read }; peerMeters.add(meter); return meter.element; },
     dispose() { clearInterval(interval); reset(); peerMeters.clear(); }
   };
 }
